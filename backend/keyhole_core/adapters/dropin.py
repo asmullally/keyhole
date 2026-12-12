@@ -4,9 +4,11 @@ Security model:
 - Discovered drop-in adapters are treated as untrusted executable extensions by default.
 - Neither `probe_cmd` nor `launch_cmd` is EVER executed until the user explicitly trusts
   the adapter (`keyhole trust-adapter <id>` or via the Keyhole popup confirmation dialog).
-- Trust is pinned to a SHA-256 fingerprint of `adapter.json` plus any local executables
-  referenced by `probe_cmd` and `launch_cmd`, so modifying an adapter after trusting it
-  automatically revokes trust until re-approved.
+- Trust is pinned to a deterministic SHA-256 fingerprint over the ENTIRE adapter directory
+  (manifest, executables, interpreter-loaded scripts, imported sibling modules, and assets).
+  Symlinks inside the adapter directory, path traversal (`..`), and unpinnable external
+  script/executable paths outside the adapter directory are rejected so every executed
+  adapter file is covered by the approved fingerprint.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -25,6 +28,72 @@ from .base import AdapterInfo, GameAdapter, RunningGameSession
 
 USER_ADAPTERS_DIR = CONFIG_DIR / "adapters"
 _ADAPTER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
+_RUNTIME_PLACEHOLDERS = frozenset(
+    {"{mode}", "{save_path}", "{width}", "{height}", "{fullscreen}", "{adapter_dir}"}
+)
+
+
+_SYSTEM_BIN_DIRS = (
+    Path("/usr/bin"),
+    Path("/bin"),
+    Path("/usr/sbin"),
+    Path("/sbin"),
+    Path("/usr/local/bin"),
+)
+
+
+def _is_system_binary(path: Path) -> bool:
+    """Return True if path resolves to a non-writable system executable binary."""
+    try:
+        resolved = path.resolve(strict=True)
+        st = os.stat(resolved)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if (st.st_mode & 0o022) != 0 or not (st.st_mode & 0o111):
+        return False
+    in_system_dir = any(d in resolved.parents for d in _SYSTEM_BIN_DIRS)
+    if not in_system_dir:
+        return False
+    if st.st_uid == 0:
+        return True
+    # In rootless user namespaces, host root-owned /usr/bin files map to overflowuid (65534).
+    return os.getuid() != 0 and st.st_uid != os.getuid() and not os.access(resolved, os.W_OK)
+
+
+def _is_within_dir(candidate: Path, root: Path) -> bool:
+    return candidate == root or root in candidate.parents
+
+
+def _validate_arg_token(token: str, adapter_root: Path) -> None:
+    """Reject path traversal or unpinnable external filesystem paths in command arguments."""
+    if "\x00" in token:
+        raise ValueError("NUL byte in command argument is not allowed")
+    if token in _RUNTIME_PLACEHOLDERS:
+        return
+
+    # Check both the full token and the value after '=' (catches --script=/tmp/x.py,
+    # PYTHONPATH=/tmp, LD_PRELOAD=/tmp/a.so, BASH_ENV=/tmp/x.sh, etc.).
+    candidates = [token]
+    if "=" in token:
+        candidates.append(token.split("=", 1)[1])
+
+    for raw_part in candidates:
+        part = raw_part.replace("{adapter_dir}", str(adapter_root))
+        for ph in _RUNTIME_PLACEHOLDERS:
+            if ph != "{adapter_dir}":
+                part = part.replace(ph, "")
+        if not part:
+            continue
+        if part.startswith("~"):
+            raise ValueError(f"Unpinnable external home path in command arguments: {token}")
+        if ".." in Path(part).parts:
+            raise ValueError(f"Path traversal in command arguments is not allowed: {token}")
+        if os.path.isabs(part):
+            resolved = Path(part).resolve()
+            if not _is_within_dir(resolved, adapter_root):
+                raise ValueError(f"Unpinnable external path outside adapter directory: {token}")
 
 
 def _resolve_cmd_argv(raw_argv: list[Any], adapter_dir: Path) -> list[str]:
@@ -34,40 +103,89 @@ def _resolve_cmd_argv(raw_argv: list[Any], adapter_dir: Path) -> list[str]:
     adapter_root = adapter_dir.resolve()
     for i, token in enumerate(raw_argv):
         s = str(token)
-        if i == 0 and (s.startswith("./") or s.startswith("../") or "/" in s):
-            candidate = (adapter_root / s).resolve() if not os.path.isabs(s) else Path(s).resolve()
-            if not os.path.isabs(s) and adapter_root not in candidate.parents and candidate != adapter_root:
-                raise ValueError(f"Relative executable escapes adapter directory: {s}")
-            resolved.append(str(candidate))
+        if "\x00" in s:
+            raise ValueError("NUL byte in command is not allowed")
+        if i == 0:
+            if not s:
+                raise ValueError("Executable name cannot be empty")
+            expanded = s.replace("{adapter_dir}", str(adapter_root))
+            if expanded.startswith("~"):
+                raise ValueError(f"Unpinnable home-relative executable: {s}")
+            if ".." in Path(expanded).parts:
+                raise ValueError(f"Executable escapes adapter directory: {s}")
+            if "/" in expanded:
+                candidate = (
+                    (adapter_root / expanded).resolve()
+                    if not os.path.isabs(expanded)
+                    else Path(expanded).resolve()
+                )
+                if not os.path.isabs(expanded):
+                    if not _is_within_dir(candidate, adapter_root):
+                        raise ValueError(f"Relative executable escapes adapter directory: {s}")
+                elif not _is_within_dir(candidate, adapter_root):
+                    if not _is_system_binary(candidate):
+                        raise ValueError(
+                            f"External executable outside adapter directory cannot be pinned: {s}"
+                        )
+                resolved.append(str(candidate))
+            else:
+                resolved.append(s)
         else:
+            _validate_arg_token(s, adapter_root)
             resolved.append(s)
     return resolved
 
 
-def compute_adapter_fingerprint(manifest_path: Path, manifest: dict[str, Any]) -> str:
-    """Compute a SHA-256 fingerprint over adapter.json and its referenced local executables."""
-    h = hashlib.sha256()
-    h.update(b"keyhole-dropin-v1\x00")
-    h.update(manifest_path.read_bytes())
-    adapter_root = manifest_path.parent.resolve()
+def compute_adapter_fingerprint(manifest_path: Path, manifest: dict[str, Any] | None = None) -> str:
+    """Compute a deterministic SHA-256 fingerprint over the entire adapter directory tree.
 
-    seen_files: set[Path] = set()
-    for field_name in ("probe_cmd", "launch_cmd"):
-        raw_cmd = manifest.get(field_name)
-        if not isinstance(raw_cmd, list) or not raw_cmd:
-            continue
-        try:
-            argv = _resolve_cmd_argv(raw_cmd, adapter_root)
-        except ValueError:
-            continue
-        exe = Path(argv[0])
-        if exe.is_absolute() and (adapter_root in exe.parents) and exe.is_file() and not exe.is_symlink():
-            if exe not in seen_files:
-                seen_files.add(exe)
-                h.update(b"\x00file:")
-                h.update(str(exe.relative_to(adapter_root)).encode("utf-8"))
-                h.update(b"\x00")
-                h.update(exe.read_bytes())
+    Covers adapter.json plus every regular file under the adapter directory (direct
+    executables, interpreter-loaded scripts, imported modules, and assets) so modifying,
+    adding, deleting, or changing execute permissions on any adapter file revokes trust.
+    Rejects symlinks or special files anywhere inside the adapter directory.
+    """
+    if manifest_path.parent.is_symlink() or manifest_path.is_symlink():
+        raise ValueError("Adapter directory or manifest cannot be a symlink")
+    adapter_root = manifest_path.parent.resolve()
+    if not adapter_root.is_dir():
+        raise ValueError(f"Adapter directory does not exist: {adapter_root}")
+
+    files: list[tuple[str, Path, bool]] = []
+    for dirpath, dirnames, filenames in os.walk(str(adapter_root), topdown=True, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        cur = Path(dirpath)
+        for dname in dirnames:
+            dpath = cur / dname
+            st = os.lstat(dpath)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise ValueError(
+                    f"Symlink or invalid directory inside adapter directory: {dpath.relative_to(adapter_root)}"
+                )
+        for fname in filenames:
+            fpath = cur / fname
+            st = os.lstat(fpath)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise ValueError(
+                    f"Symlink or non-regular file inside adapter directory: {fpath.relative_to(adapter_root)}"
+                )
+            rel_posix = fpath.relative_to(adapter_root).as_posix()
+            files.append((rel_posix, fpath, bool(st.st_mode & 0o111)))
+
+    files.sort(key=lambda item: item[0])
+    h = hashlib.sha256()
+    h.update(b"keyhole-dropin-v2\x00")
+    for rel_posix, fpath, is_exec in files:
+        raw = fpath.read_bytes()
+        h.update(b"file\x00")
+        h.update(rel_posix.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(b"x" if is_exec else b"-")
+        h.update(b"\x00")
+        h.update(str(len(raw)).encode("ascii"))
+        h.update(b"\x00")
+        h.update(raw)
+        h.update(b"\x00")
     return h.hexdigest()
 
 
@@ -125,7 +243,12 @@ class DropinAdapter(GameAdapter):
         self.commands_summary = _summarize_commands(manifest)
 
     def is_trusted(self, cfg: AppConfig) -> bool:
-        return cfg.is_adapter_trusted(self.adapter_id, self.fingerprint)
+        try:
+            fp = compute_adapter_fingerprint(self.manifest_path, self.manifest)
+        except (OSError, ValueError):
+            return False
+        self.fingerprint = fp
+        return cfg.is_adapter_trusted(self.adapter_id, fp)
 
     def probe(self, cfg: AppConfig) -> AdapterInfo:
         # Never execute untrusted drop-in adapter code or probe commands during status discovery.
@@ -150,6 +273,7 @@ class DropinAdapter(GameAdapter):
             try:
                 argv = _resolve_cmd_argv(self.probe_cmd, self.adapter_dir)
                 env = os.environ.copy()
+                env["PYTHONDONTWRITEBYTECODE"] = "1"
                 env["KEYHOLE_ADAPTER_DIR"] = str(self.adapter_dir)
                 proc = subprocess.run(
                     argv,
@@ -271,6 +395,7 @@ class DropinAdapter(GameAdapter):
 
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["KEYHOLE_MODE"] = mode
         env["KEYHOLE_ADAPTER_ID"] = self.adapter_id
         env["KEYHOLE_ADAPTER_DIR"] = str(self.adapter_dir)

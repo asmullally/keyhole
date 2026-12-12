@@ -2,12 +2,97 @@
 
 from __future__ import annotations
 
+import base64
+import os
+import stat
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SETUP_SCRIPT = REPO_ROOT / "setup-privilege.sh"
+
+
+def _make_authorized_pub(path: Path, *, include_recovery: bool = True) -> None:
+    prim = Ed25519PrivateKey.generate().public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    lines = [f"{base64.b64encode(prim).decode('ascii')} primary"]
+    if include_recovery:
+        rec = Ed25519PrivateKey.generate().public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        lines.append(f"{base64.b64encode(rec).decode('ascii')} recovery")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(path, 0o644)
+
+
+def _setup_mock_recovery_stack(root: Path) -> dict[str, Path]:
+    """Create a complete mock recovery stack owned by current uid for Bash preflight tests."""
+    bin_dir = root / "bin"
+    lib_dir = root / "lib" / "keyhole"
+    core_dir = lib_dir / "keyhole_core"
+    etc_dir = root / "etc" / "keyhole"
+    sudo_dir = root / "sudoers.d"
+    for d in (bin_dir, lib_dir, core_dir, etc_dir, sudo_dir):
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o755)
+
+    elevate_dst = bin_dir / "keyhole-elevate"
+    elevate_dst.write_text("#!/usr/bin/python3 -I\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+    os.chmod(elevate_dst, 0o755)
+
+    cli_dst = bin_dir / "keyhole"
+    cli_dst.write_text("#!/usr/bin/python3 -I\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+    os.chmod(cli_dst, 0o755)
+
+    (core_dir / "cli.py").write_text("# mock cli\n", encoding="utf-8")
+    os.chmod(core_dir / "cli.py", 0o644)
+
+    auth_pub = etc_dir / "authorized.pub"
+    _make_authorized_pub(auth_pub, include_recovery=True)
+
+    sudoers_base = sudo_dir / "50-keyhole"
+    sudoers_base.write_text("# valid sudoers comment\n", encoding="utf-8")
+    os.chmod(sudoers_base, 0o440)
+
+    # Stub visudo on PATH so unit tests do not require root to invoke visudo.
+    stub_visudo = bin_dir / "visudo"
+    stub_visudo.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    os.chmod(stub_visudo, 0o755)
+
+    return {
+        "bin_dir": bin_dir,
+        "elevate_dst": elevate_dst,
+        "cli_dst": cli_dst,
+        "lib_dst": lib_dir,
+        "etc_dir": etc_dir,
+        "auth_pub": auth_pub,
+        "sudoers_base": sudoers_base,
+        "stub_visudo": stub_visudo,
+    }
+
+
+def _run_preflight_in_conditional(paths: dict[str, Path]) -> subprocess.CompletedProcess[str]:
+    """Run verify_recovery_available inside `if ! ...` (which disables Bash set -e)."""
+    script = (
+        f'source "{SETUP_SCRIPT}"\n'
+        f'ELEVATE_DST="{paths["elevate_dst"]}"\n'
+        f'CLI_DST="{paths["cli_dst"]}"\n'
+        f'LIB_DST="{paths["lib_dst"]}"\n'
+        f'ETC_DIR="{paths["etc_dir"]}"\n'
+        f'AUTH_PUB_DST="{paths["auth_pub"]}"\n'
+        f'SUDOERS_BASE="{paths["sudoers_base"]}"\n'
+        'if ! verify_recovery_available; then\n'
+        '  echo "PREFLIGHT_BLOCKED"\n'
+        '  exit 42\n'
+        'fi\n'
+        'echo "PREFLIGHT_PASSED"\n'
+    )
+    env = os.environ.copy()
+    env["KEYHOLE_EXPECTED_OWNER_UID"] = str(os.getuid())
+    env["PATH"] = f"{paths['bin_dir']}:{env.get('PATH', '')}"
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, check=False)
 
 
 class TestSetupPrivilegeScript(unittest.TestCase):
@@ -30,6 +115,52 @@ class TestSetupPrivilegeScript(unittest.TestCase):
         install_idx = strict_section.find('install_sudoers_file "$STRICT_RULE"')
         self.assertGreater(verify_idx, 0)
         self.assertGreater(install_idx, verify_idx)
+
+    def test_preflight_passes_for_valid_stack_and_fails_closed_inside_conditional(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths = _setup_mock_recovery_stack(Path(td))
+
+            # 1. Valid stack passes preflight inside `if ! verify_recovery_available`
+            ok = _run_preflight_in_conditional(paths)
+            self.assertEqual(ok.returncode, 0, ok.stderr + ok.stdout)
+            self.assertIn("PREFLIGHT_PASSED", ok.stdout)
+
+            # 2. Unsafe permissions (world-writable) on an early check MUST fail closed even
+            #    though the final `--help` commands still succeed!
+            os.chmod(paths["auth_pub"], 0o666)
+            bad_mode = _run_preflight_in_conditional(paths)
+            self.assertEqual(bad_mode.returncode, 42, bad_mode.stdout + bad_mode.stderr)
+            self.assertIn("PREFLIGHT_BLOCKED", bad_mode.stdout)
+            os.chmod(paths["auth_pub"], 0o644)
+
+            # 3. Missing recovery key in authorized.pub MUST fail closed inside conditional!
+            _make_authorized_pub(paths["auth_pub"], include_recovery=False)
+            bad_key = _run_preflight_in_conditional(paths)
+            self.assertEqual(bad_key.returncode, 42, bad_key.stdout + bad_key.stderr)
+            self.assertIn("PREFLIGHT_BLOCKED", bad_key.stdout)
+            _make_authorized_pub(paths["auth_pub"], include_recovery=True)
+
+            # 4. World-writable file nested inside LIB_DST MUST fail closed!
+            nested = paths["lib_dst"] / "keyhole_core" / "crypto.py"
+            nested.write_text("# mock\n", encoding="utf-8")
+            os.chmod(nested, stat.S_IRUSR | stat.S_IWUSR | stat.S_IWOTH)
+            bad_nested = _run_preflight_in_conditional(paths)
+            self.assertEqual(bad_nested.returncode, 42, bad_nested.stdout + bad_nested.stderr)
+            self.assertIn("PREFLIGHT_BLOCKED", bad_nested.stdout)
+            os.chmod(nested, 0o644)
+
+            # 5. Failing visudo check MUST fail closed even though `--help` still succeeds!
+            paths["stub_visudo"].write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+            bad_sudo = _run_preflight_in_conditional(paths)
+            self.assertEqual(bad_sudo.returncode, 42, bad_sudo.stdout + bad_sudo.stderr)
+            self.assertIn("PREFLIGHT_BLOCKED", bad_sudo.stdout)
+            paths["stub_visudo"].write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+
+            # 6. Failing recovery CLI (`keyhole recover --help`) MUST fail closed!
+            paths["cli_dst"].write_text("#!/usr/bin/python3 -I\nimport sys\nsys.exit(1)\n", encoding="utf-8")
+            bad_cli = _run_preflight_in_conditional(paths)
+            self.assertEqual(bad_cli.returncode, 42, bad_cli.stdout + bad_cli.stderr)
+            self.assertIn("PREFLIGHT_BLOCKED", bad_cli.stdout)
 
 
 if __name__ == "__main__":

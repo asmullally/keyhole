@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -48,24 +49,57 @@ def _unescape_proc_mounts(field: str) -> str:
 
 
 def _fsync_dir(dir_path: Path) -> None:
+    """Flush directory entries to stable storage; propagates OSError on failure."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(str(dir_path), flags)
     try:
-        fd = os.open(str(dir_path), os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    except OSError:
-        pass
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_file(file_path: Path) -> None:
+    """Flush regular file contents to stable storage; propagates OSError on failure."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(file_path), flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_tree(root_dir: Path) -> None:
+    """Recursively flush all regular files and directory entries under root_dir.
+
+    Walks bottom-up without following symlinks so every file's backing data and
+    every subdirectory's entries are durable before parent directories are flushed.
+    Raises OSError if any required flush fails.
+    """
+    for dirpath, _dirnames, filenames in os.walk(str(root_dir), topdown=False, followlinks=False):
+        cur_dir = Path(dirpath)
+        for fname in filenames:
+            fpath = cur_dir / fname
+            st = os.lstat(fpath)
+            if stat.S_ISREG(st.st_mode):
+                _fsync_file(fpath)
+        _fsync_dir(cur_dir)
+    _fsync_dir(root_dir.parent)
 
 
 def _write_durable_json(path: Path, data: dict[str, Any], mode: int = 0o600) -> None:
-    """Atomically write JSON with file + directory fsync so metadata survives crashes."""
+    """Atomically write JSON with full write + file and directory fsync."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     encoded = (json.dumps(data, indent=2) + "\n").encode("utf-8")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
-        os.write(fd, encoded)
+        view = memoryview(encoded)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(f"Short write while writing {tmp}")
+            written += n
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -132,6 +166,60 @@ def _read_proc_mounts(proc_mounts_path: Path = Path("/proc/mounts")) -> list[tup
     return entries
 
 
+@dataclass(frozen=True)
+class _MountInfoEntry:
+    mount_id: int
+    parent_id: int
+    dev_id: str
+    mount_point: str
+    fstype: str
+    source: str
+
+
+def _read_mountinfo(mountinfo_path: Path = Path("/proc/self/mountinfo")) -> list[_MountInfoEntry]:
+    """Parse /proc/self/mountinfo entries in kernel order."""
+    entries: list[_MountInfoEntry] = []
+    try:
+        lines = mountinfo_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return entries
+    for line in lines:
+        parts = line.split(" ")
+        if len(parts) < 10:
+            continue
+        try:
+            sep = parts.index("-")
+        except ValueError:
+            continue
+        if sep < 6 or len(parts) < sep + 3:
+            continue
+        try:
+            mount_id = int(parts[0])
+            parent_id = int(parts[1])
+        except ValueError:
+            continue
+        entries.append(
+            _MountInfoEntry(
+                mount_id=mount_id,
+                parent_id=parent_id,
+                dev_id=parts[2],
+                mount_point=_unescape_proc_mounts(parts[4]),
+                fstype=parts[sep + 1],
+                source=_unescape_proc_mounts(parts[sep + 2]),
+            )
+        )
+    return entries
+
+
+def _same_mount_source(src: str, expected_source: str) -> bool:
+    try:
+        if str(Path(src).resolve()) == expected_source:
+            return True
+    except OSError:
+        pass
+    return src == expected_source
+
+
 def is_path_mounted(mount_path: Path, *, proc_mounts_path: Path = Path("/proc/mounts")) -> bool:
     """Return True if *any* filesystem is mounted at mount_path."""
     target = str(mount_path.resolve())
@@ -146,19 +234,55 @@ def is_vault_mounted(
     cipher_dir: Path,
     *,
     proc_mounts_path: Path = Path("/proc/mounts"),
+    mountinfo_path: Path | None = None,
 ) -> bool:
-    """Return True ONLY if mount_path is mounted as a fuse.gocryptfs mount backed by cipher_dir."""
+    """Return True ONLY if the active (topmost) mount exposed at mount_path is
+    a fuse.gocryptfs mount backed by cipher_dir.
+
+    Handles stacked mounts and ancestor overmounts:
+    - When reading /proc/self/mountinfo (default when proc_mounts_path is /proc/mounts,
+      or when mountinfo_path is explicitly provided), selects the topmost un-obscured
+      mount entry at mount_path AND verifies its major:minor device ID matches
+      os.stat(mount_path).st_dev.
+    - When reading a custom /proc/mounts file (e.g. unit tests), inspects ONLY the
+      last (topmost) entry for mount_path rather than accepting any obscured entry.
+    """
+    if mount_path.is_symlink() or not mount_path.exists():
+        return False
+
     target = str(mount_path.resolve())
     expected_source = str(cipher_dir.resolve())
-    for src, mp, fstype in _read_proc_mounts(proc_mounts_path):
-        if mp == target and fstype == "fuse.gocryptfs":
+
+    use_mountinfo = mountinfo_path is not None or proc_mounts_path == Path("/proc/mounts")
+    if use_mountinfo:
+        mi_path = mountinfo_path if mountinfo_path is not None else Path("/proc/self/mountinfo")
+        entries = _read_mountinfo(mi_path)
+        if entries:
+            matching = [e for e in entries if e.mount_point == target]
+            if not matching:
+                return False
+            # Any entry at `target` whose mount_id is the parent_id of another entry at `target`
+            # is obscured by a stacked mount directly on top of it.
+            obscured_ids = {e.parent_id for e in matching}
+            topmost = [e for e in matching if e.mount_id not in obscured_ids]
+            active = topmost[-1] if topmost else matching[-1]
             try:
-                if str(Path(src).resolve()) == expected_source:
-                    return True
+                st = os.stat(mount_path)
             except OSError:
-                if src == expected_source:
-                    return True
-    return False
+                return False
+            actual_dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            if active.dev_id != actual_dev:
+                return False
+            return active.fstype == "fuse.gocryptfs" and _same_mount_source(active.source, expected_source)
+        if mountinfo_path is not None:
+            return False
+
+    # Fallback (or explicit proc_mounts_path): inspect ONLY the topmost (last) mount at target.
+    matching_proc = [entry for entry in _read_proc_mounts(proc_mounts_path) if entry[1] == target]
+    if not matching_proc:
+        return False
+    src, _mp, fstype = matching_proc[-1]
+    return fstype == "fuse.gocryptfs" and _same_mount_source(src, expected_source)
 
 
 def _make_slug(name: str, folders_dir: Path) -> str:
@@ -312,7 +436,10 @@ def create_folder_vault(
             mount_path.mkdir(parents=True, exist_ok=True)
             os.chmod(mount_path, 0o700)
 
-        # Phase 2: Durably commit vault.enc (both primary and recovery wrappers) + fsync.
+        # Phase 2: Flush all encrypted backing files & directory entries to disk,
+        # then durably commit vault.enc (both primary and recovery wrappers).
+        # Any fsync failure aborts BEFORE vault_committed=True and BEFORE plaintext deletion.
+        _fsync_tree(cipher_dir)
         vault_doc = encrypt_secret_vault(
             kind="folder",
             secret_payload={"gocryptfs_pass": master_pass},
@@ -333,7 +460,7 @@ def create_folder_vault(
             lanes=lanes,
         )
         _write_durable_json(vault_path, vault_doc, mode=0o600)
-        _fsync_dir(cipher_dir)
+        _fsync_dir(folders_dir)
 
         # Phase 3: Re-read from disk and verify BOTH primary and recovery decryption succeed.
         disk_doc = json.loads(vault_path.read_text(encoding="utf-8"))
@@ -504,10 +631,11 @@ def unencrypt_folder(slug: str, folders_dir: Path = FOLDERS_DIR) -> tuple[bool, 
     if not is_vault_mounted(mount_path, cipher_dir):
         if is_path_mounted(mount_path):
             raise RuntimeError(
-                f"Refusing to unencrypt '{display_name}': the mount at {mount_path} is not backed by this vault's encrypted store."
+                f"Refusing to unencrypt '{display_name}': the active mount exposed at {mount_path} is not backed by this vault's encrypted store."
             )
         raise RuntimeError(f"Unlock '{display_name}' first before permanently unencrypting it.")
 
+    initial_dev = os.stat(mount_path).st_dev
     staging = Path(
         tempfile.mkdtemp(prefix=f".keyhole-unencrypt-{slug}-", dir=str(mount_path.parent))
     )
@@ -523,9 +651,10 @@ def unencrypt_folder(slug: str, folders_dir: Path = FOLDERS_DIR) -> tuple[bool, 
                 shutil.copy2(item, dst, follow_symlinks=False)
             restored += 1
 
-        # Re-verify mount identity right before unmounting, then unmount FUSE.
-        if not is_vault_mounted(mount_path, cipher_dir):
+        # Re-verify topmost active mount identity and device ID right before unmounting.
+        if not is_vault_mounted(mount_path, cipher_dir) or os.stat(mount_path).st_dev != initial_dev:
             raise RuntimeError(f"Mount identity changed for '{display_name}' before unmount; aborting safely.")
+        _fsync_tree(staging)
         _run_fusermount_unmount(mount_path)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
@@ -533,6 +662,7 @@ def unencrypt_folder(slug: str, folders_dir: Path = FOLDERS_DIR) -> tuple[bool, 
 
     for item in staging.iterdir():
         shutil.move(str(item), str(mount_path / item.name))
+    _fsync_dir(mount_path)
     shutil.rmtree(staging, ignore_errors=True)
 
     shutil.rmtree(folders_dir / slug)

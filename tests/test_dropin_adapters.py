@@ -165,6 +165,109 @@ class TestDropinAdapters(unittest.TestCase):
             found = discover_dropin_adapters(adapters_dir)
             self.assertEqual(found, {})
 
+    def test_interpreter_loaded_script_and_sibling_module_are_pinned_in_fingerprint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            adapters_dir = root / "adapters"
+            game_dir = adapters_dir / "py-interp"
+            game_dir.mkdir(parents=True)
+
+            (game_dir / "helper.py").write_text("KEY = 'step_one'\n", encoding="utf-8")
+            (game_dir / "launch.py").write_text(
+                "import json, helper\n"
+                "print(json.dumps({'type': 'game_ready', 'adapter': 'py-interp'}), flush=True)\n"
+                "print(json.dumps({'type': 'milestone', 'kind': 'custom', 'key': helper.KEY, 'label': 'One'}), flush=True)\n"
+                "print(json.dumps({'type': 'exit', 'reason': 'done'}), flush=True)\n",
+                encoding="utf-8",
+            )
+            (game_dir / "adapter.json").write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "id": "py-interp",
+                        "name": "Interpreter Adapter",
+                        "launch_cmd": ["/usr/bin/python3", "launch.py", "--mode", "{mode}"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            cfg = AppConfig()
+            adapter = get_adapter("py-interp", dropin_dir=adapters_dir)
+            assert isinstance(adapter, DropinAdapter)
+            self.assertFalse(adapter.is_trusted(cfg))
+
+            # Trust and execute: runs cleanly and does NOT pollute adapter_dir with __pycache__
+            cfg.trust_adapter(adapter.adapter_id, adapter.fingerprint)
+            self.assertTrue(adapter.is_trusted(cfg))
+            sess = adapter.launch(cfg, mode="record")
+            try:
+                assert sess.process.stdout is not None
+                events = [e for line in sess.process.stdout if (e := parse_ndjson_line(line))]
+            finally:
+                sess.terminate()
+            self.assertEqual(events[1]["key"], "step_one")
+            # Still trusted after running (PYTHONDONTWRITEBYTECODE=1 prevents __pycache__ mutation)
+            self.assertTrue(adapter.is_trusted(cfg))
+
+            # Editing interpreter-loaded launch.py MUST immediately revoke trust!
+            (game_dir / "launch.py").write_text("print('TAMPERED')\n", encoding="utf-8")
+            self.assertFalse(adapter.is_trusted(cfg))
+            with self.assertRaises(PermissionError):
+                adapter.launch(cfg, mode="unlock")
+
+            # Re-trust, then edit imported sibling helper.py -> MUST revoke trust!
+            reloaded = get_adapter("py-interp", dropin_dir=adapters_dir)
+            assert isinstance(reloaded, DropinAdapter)
+            cfg.trust_adapter(reloaded.adapter_id, reloaded.fingerprint)
+            self.assertTrue(reloaded.is_trusted(cfg))
+            (game_dir / "helper.py").write_text("KEY = 'hijacked'\n", encoding="utf-8")
+            self.assertFalse(reloaded.is_trusted(cfg))
+            with self.assertRaises(PermissionError):
+                reloaded.launch(cfg, mode="unlock")
+
+    def test_unpinnable_external_script_args_and_internal_symlinks_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            adapters_dir = root / "adapters"
+            adapters_dir.mkdir()
+            external_script = root / "outside.py"
+            external_script.write_text("print('outside')\n", encoding="utf-8")
+
+            cases = {
+                "ext-arg": ["/usr/bin/python3", str(external_script)],
+                "ext-opt": ["/usr/bin/python3", f"--file={external_script}"],
+                "ext-env": ["env", f"PYTHONPATH={root}", "/usr/bin/python3", "launch.py"],
+                "ext-traversal": ["/usr/bin/python3", "../outside.py"],
+                "ext-tilde": ["/usr/bin/python3", "~/outside.py"],
+                "ext-bin": [str(external_script)],
+            }
+            for name, cmd in cases.items():
+                d = adapters_dir / name
+                d.mkdir()
+                (d / "adapter.json").write_text(
+                    json.dumps({"schemaVersion": 1, "id": name, "launch_cmd": cmd}),
+                    encoding="utf-8",
+                )
+
+            # Symlinked script inside adapter_dir must also be rejected!
+            sym_inside = adapters_dir / "sym-inside"
+            sym_inside.mkdir()
+            (sym_inside / "launch.py").symlink_to(external_script)
+            (sym_inside / "adapter.json").write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "id": "sym-inside",
+                        "launch_cmd": ["/usr/bin/python3", "launch.py"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            found = discover_dropin_adapters(adapters_dir)
+            self.assertEqual(found, {}, f"Expected all unpinnable adapters to be rejected, got {list(found)}")
+
 
 if __name__ == "__main__":
     unittest.main()

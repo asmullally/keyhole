@@ -71,7 +71,6 @@ install_sudoers_file() {
 install_root_owned_recovery_cli() {
   [[ -d $CORE_SRC ]] || { echo "Missing $CORE_SRC" >&2; exit 1; }
 
-  # Stage clean root-owned copy of keyhole_core in /usr/local/lib/keyhole (never depends on user checkout).
   local stage
   stage="$(mktemp -d /usr/local/lib/.keyhole-stage-XXXXXX)"
   trap 'rm -rf "$stage"' RETURN
@@ -89,7 +88,6 @@ install_root_owned_recovery_cli() {
   chown -R root:root "$LIB_DST"
   chmod 0755 "$LIB_DST"
 
-  # Isolated-mode (-I) system recovery CLI: ignores PYTHONPATH, user site-packages, and user checkouts.
   local cli_tmp
   cli_tmp="$(mktemp)"
   cat > "$cli_tmp" <<'EOF'
@@ -109,35 +107,61 @@ EOF
   rm -f "$cli_tmp"
 }
 
+# Every check below explicitly propagates failure via `|| return 1` so it ALWAYS
+# fails closed even when invoked inside `if ! ...` or `... || ...` (where Bash disables set -e).
 assert_root_owned_safe() {
   local path="$1"
   local kind="$2" # f or d
+  local expected_uid=0
+  if [[ $(id -u) -ne 0 && -n ${KEYHOLE_EXPECTED_OWNER_UID:-} ]]; then
+    expected_uid="$KEYHOLE_EXPECTED_OWNER_UID"
+  fi
   if [[ $kind == "f" ]]; then
     [[ -f $path && ! -L $path ]] || { echo "Recovery check failed: missing regular file $path" >&2; return 1; }
   else
     [[ -d $path && ! -L $path ]] || { echo "Recovery check failed: missing directory $path" >&2; return 1; }
   fi
   local uid mode
-  uid=$(stat -c '%u' "$path")
-  mode=$(stat -c '%a' "$path")
-  [[ $uid -eq 0 ]] || { echo "Recovery check failed: $path is not owned by root (uid=$uid)" >&2; return 1; }
-  # Reject group- or world-writable permissions (octal last two digits having write bit 2/3/6/7).
+  uid=$(stat -c '%u' "$path") || { echo "Recovery check failed: cannot stat uid of $path" >&2; return 1; }
+  mode=$(stat -c '%a' "$path") || { echo "Recovery check failed: cannot stat mode of $path" >&2; return 1; }
+  [[ $uid =~ ^[0-9]+$ && $uid -eq $expected_uid ]] || { echo "Recovery check failed: $path is not owned by uid $expected_uid (got uid=$uid)" >&2; return 1; }
+  [[ $mode =~ ^[0-7]+$ ]] || { echo "Recovery check failed: invalid mode '$mode' for $path" >&2; return 1; }
   if [[ $(( 8#$mode & 8#022 )) -ne 0 ]]; then
     echo "Recovery check failed: $path has unsafe write permissions ($mode)" >&2
     return 1
   fi
+  return 0
 }
 
 verify_recovery_available() {
-  assert_root_owned_safe "$ELEVATE_DST" f
-  assert_root_owned_safe "$CLI_DST" f
-  assert_root_owned_safe "$LIB_DST" d
-  assert_root_owned_safe "$LIB_DST/keyhole_core/cli.py" f
-  assert_root_owned_safe "$AUTH_PUB_DST" f
-  assert_root_owned_safe "$SUDOERS_BASE" f
+  assert_root_owned_safe "$ELEVATE_DST" f || return 1
+  assert_root_owned_safe "$CLI_DST" f || return 1
+  assert_root_owned_safe "$LIB_DST" d || return 1
+  assert_root_owned_safe "$LIB_DST/keyhole_core" d || return 1
+  assert_root_owned_safe "$LIB_DST/keyhole_core/cli.py" f || return 1
 
-  # Confirm authorized.pub contains at least one valid 32-byte Ed25519 recovery public key.
-  /usr/bin/python3 -I - "$AUTH_PUB_DST" <<'PY'
+  # Verify every file and directory inside $LIB_DST is root-owned and not group/world-writable.
+  local entry
+  while IFS= read -r -d '' entry; do
+    if [[ -L $entry ]]; then
+      echo "Recovery check failed: unexpected symlink inside $LIB_DST: $entry" >&2
+      return 1
+    elif [[ -d $entry ]]; then
+      assert_root_owned_safe "$entry" d || return 1
+    elif [[ -f $entry ]]; then
+      assert_root_owned_safe "$entry" f || return 1
+    else
+      echo "Recovery check failed: unexpected entry inside $LIB_DST: $entry" >&2
+      return 1
+    fi
+  done < <(find "$LIB_DST" -mindepth 1 -print0) || return 1
+
+  assert_root_owned_safe "$ETC_DIR" d || return 1
+  assert_root_owned_safe "$AUTH_PUB_DST" f || return 1
+  assert_root_owned_safe "$SUDOERS_BASE" f || return 1
+
+  # Confirm authorized.pub contains valid 32-byte Ed25519 primary AND recovery keys.
+  /usr/bin/python3 -I - "$AUTH_PUB_DST" <<'PY' || return 1
 import base64, sys
 from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -150,8 +174,7 @@ for raw in pub_path.read_text(encoding="utf-8").splitlines():
     if not line or line.startswith("#"):
         continue
     parts = line.split()
-    key = Ed25519PublicKey.from_public_bytes(base64.b64decode(parts[0]))
-    _ = key
+    Ed25519PublicKey.from_public_bytes(base64.b64decode(parts[0]))
     tag = parts[1].lower() if len(parts) > 1 else ""
     if tag == "recovery":
         has_recovery = True
@@ -163,96 +186,110 @@ if not (has_primary and has_recovery):
 PY
 
   # Confirm base sudoers drop-in is valid.
-  visudo -cf "$SUDOERS_BASE" >/dev/null
+  visudo -cf "$SUDOERS_BASE" >/dev/null || {
+    echo "Recovery check failed: $SUDOERS_BASE failed visudo validation" >&2
+    return 1
+  }
 
   # Confirm both root-owned executables actually run cleanly under python3 -I.
-  "$CLI_DST" recover --help >/dev/null
-  /usr/bin/python3 -I "$ELEVATE_DST" --help >/dev/null
+  "$CLI_DST" recover --help >/dev/null || {
+    echo "Recovery check failed: $CLI_DST recover --help failed" >&2
+    return 1
+  }
+  /usr/bin/python3 -I "$ELEVATE_DST" --help >/dev/null || {
+    echo "Recovery check failed: $ELEVATE_DST --help failed" >&2
+    return 1
+  }
+  return 0
 }
 
-cmd="${1:-}"
-shift || true
+main() {
+  local cmd="${1:-}"
+  shift || true
 
-case "$cmd" in
-  install)
-    require_root
-    TARGET_USER=""
-    PUB_SRC=""
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --user) TARGET_USER="${2:-}"; shift 2 ;;
-        --pub) PUB_SRC="${2:-}"; shift 2 ;;
-        *) echo "Unknown option: $1" >&2; exit 1 ;;
-      esac
-    done
-    [[ -n $TARGET_USER ]] || { echo "--user is required" >&2; exit 1; }
-    validate_username "$TARGET_USER"
-    [[ -f $ELEVATE_SRC ]] || { echo "Missing $ELEVATE_SRC" >&2; exit 1; }
+  case "$cmd" in
+    install)
+      require_root
+      local TARGET_USER=""
+      local PUB_SRC=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --user) TARGET_USER="${2:-}"; shift 2 ;;
+          --pub) PUB_SRC="${2:-}"; shift 2 ;;
+          *) echo "Unknown option: $1" >&2; exit 1 ;;
+        esac
+      done
+      [[ -n $TARGET_USER ]] || { echo "--user is required" >&2; exit 1; }
+      validate_username "$TARGET_USER"
+      [[ -f $ELEVATE_SRC ]] || { echo "Missing $ELEVATE_SRC" >&2; exit 1; }
 
-    install -d -o root -g root -m 0755 "$ETC_DIR"
-    install -o root -g root -m 0755 "$ELEVATE_SRC" "$ELEVATE_DST"
-    install_root_owned_recovery_cli
+      install -d -o root -g root -m 0755 "$ETC_DIR"
+      install -o root -g root -m 0755 "$ELEVATE_SRC" "$ELEVATE_DST"
+      install_root_owned_recovery_cli
 
-    if [[ -n $PUB_SRC && -f $PUB_SRC ]]; then
-      install -o root -g root -m 0644 "$PUB_SRC" "$AUTH_PUB_DST"
-    fi
+      if [[ -n $PUB_SRC && -f $PUB_SRC ]]; then
+        install -o root -g root -m 0644 "$PUB_SRC" "$AUTH_PUB_DST"
+      fi
 
-    BASE_RULE=$(cat <<EOF
+      local BASE_RULE
+      BASE_RULE=$(cat <<EOF
 # Managed by Keyhole — allow challenge-response verifier only.
 Defaults!$ELEVATE_DST env_reset
 $TARGET_USER ALL=(root) NOPASSWD: $ELEVATE_DST
 EOF
 )
-    install_sudoers_file "$BASE_RULE" "$SUDOERS_BASE"
-    echo "Installed root-owned $ELEVATE_DST, $CLI_DST, $LIB_DST, and $SUDOERS_BASE for user $TARGET_USER."
-    ;;
+      install_sudoers_file "$BASE_RULE" "$SUDOERS_BASE"
+      echo "Installed root-owned $ELEVATE_DST, $CLI_DST, $LIB_DST, and $SUDOERS_BASE for user $TARGET_USER."
+      ;;
 
-  update-keys)
-    require_root
-    PUB_SRC=""
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --pub) PUB_SRC="${2:-}"; shift 2 ;;
-        *) echo "Unknown option: $1" >&2; exit 1 ;;
-      esac
-    done
-    [[ -n $PUB_SRC && -f $PUB_SRC ]] || { echo "Valid --pub file required" >&2; exit 1; }
-    install -d -o root -g root -m 0755 "$ETC_DIR"
-    install -o root -g root -m 0644 "$PUB_SRC" "$AUTH_PUB_DST"
-    # Keep root-owned recovery library in sync whenever keys are updated.
-    if [[ -d $CORE_SRC ]]; then
-      install_root_owned_recovery_cli
-    fi
-    echo "Updated $AUTH_PUB_DST."
-    ;;
+    update-keys)
+      require_root
+      local PUB_SRC=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --pub) PUB_SRC="${2:-}"; shift 2 ;;
+          *) echo "Unknown option: $1" >&2; exit 1 ;;
+        esac
+      done
+      [[ -n $PUB_SRC && -f $PUB_SRC ]] || { echo "Valid --pub file required" >&2; exit 1; }
+      install -d -o root -g root -m 0755 "$ETC_DIR"
+      install -o root -g root -m 0644 "$PUB_SRC" "$AUTH_PUB_DST"
+      if [[ -d $CORE_SRC ]]; then
+        install_root_owned_recovery_cli
+      fi
+      echo "Updated $AUTH_PUB_DST."
+      ;;
 
-  verify-recovery)
-    require_root
-    verify_recovery_available
-    echo "Recovery verification passed."
-    ;;
-
-  strict)
-    require_root
-    TARGET_USER=""
-    ACTION=""
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --user) TARGET_USER="${2:-}"; shift 2 ;;
-        --enable) ACTION="enable"; shift ;;
-        --disable) ACTION="disable"; shift ;;
-        *) echo "Unknown option: $1" >&2; exit 1 ;;
-      esac
-    done
-    [[ -n $TARGET_USER ]] || { echo "--user is required" >&2; exit 1; }
-    validate_username "$TARGET_USER"
-
-    if [[ $ACTION == "enable" ]]; then
-      verify_recovery_available || {
-        echo "Refusing Strict Mode: root-owned recovery stack failed verification." >&2
+    verify-recovery)
+      require_root
+      if ! verify_recovery_available; then
         exit 1
-      }
-      STRICT_RULE=$(cat <<EOF
+      fi
+      echo "Recovery verification passed."
+      ;;
+
+    strict)
+      require_root
+      local TARGET_USER=""
+      local ACTION=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --user) TARGET_USER="${2:-}"; shift 2 ;;
+          --enable) ACTION="enable"; shift ;;
+          --disable) ACTION="disable"; shift ;;
+          *) echo "Unknown option: $1" >&2; exit 1 ;;
+        esac
+      done
+      [[ -n $TARGET_USER ]] || { echo "--user is required" >&2; exit 1; }
+      validate_username "$TARGET_USER"
+
+      if [[ $ACTION == "enable" ]]; then
+        if ! verify_recovery_available; then
+          echo "Refusing Strict Mode: root-owned recovery stack failed verification." >&2
+          exit 1
+        fi
+        local STRICT_RULE
+        STRICT_RULE=$(cat <<EOF
 # Managed by Keyhole — Strict Mode (disables normal password sudo for $TARGET_USER)
 # Recovery: run '/usr/local/bin/keyhole recover' in any terminal or TTY with your offline Base32 key.
 Defaults!$ELEVATE_DST env_reset
@@ -260,31 +297,37 @@ $TARGET_USER ALL=(ALL:ALL) !ALL
 $TARGET_USER ALL=(root) NOPASSWD: $ELEVATE_DST
 EOF
 )
-      install_sudoers_file "$STRICT_RULE" "$SUDOERS_STRICT"
-      echo "Strict Mode ENABLED for $TARGET_USER."
-    elif [[ $ACTION == "disable" ]]; then
-      rm -f "$SUDOERS_STRICT"
-      echo "Strict Mode DISABLED for $TARGET_USER (normal sudo restored)."
-    else
-      echo "Specify --enable or --disable" >&2
+        install_sudoers_file "$STRICT_RULE" "$SUDOERS_STRICT"
+        echo "Strict Mode ENABLED for $TARGET_USER."
+      elif [[ $ACTION == "disable" ]]; then
+        rm -f "$SUDOERS_STRICT"
+        echo "Strict Mode DISABLED for $TARGET_USER (normal sudo restored)."
+      else
+        echo "Specify --enable or --disable" >&2
+        exit 1
+      fi
+      ;;
+
+    uninstall)
+      require_root
+      rm -f "$SUDOERS_STRICT" "$SUDOERS_BASE" "$ELEVATE_DST" "$CLI_DST"
+      rm -rf "$LIB_DST" "$ETC_DIR"
+      echo "Removed Keyhole privileged components."
+      ;;
+
+    -h|--help|"")
+      usage
+      ;;
+
+    *)
+      echo "Unknown command: $cmd" >&2
+      usage
       exit 1
-    fi
-    ;;
+      ;;
+  esac
+}
 
-  uninstall)
-    require_root
-    rm -f "$SUDOERS_STRICT" "$SUDOERS_BASE" "$ELEVATE_DST" "$CLI_DST"
-    rm -rf "$LIB_DST" "$ETC_DIR"
-    echo "Removed Keyhole privileged components."
-    ;;
-
-  -h|--help|"")
-    usage
-    ;;
-
-  *)
-    echo "Unknown command: $cmd" >&2
-    usage
-    exit 1
-    ;;
-esac
+# Only execute main when run directly (allows sourcing for unit tests).
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

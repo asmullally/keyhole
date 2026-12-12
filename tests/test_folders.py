@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
@@ -63,6 +64,81 @@ class TestFolderVaults(unittest.TestCase):
             # Exact vault mount matches
             proc_mounts.write_text(f"{ours_esc} {mp_esc} fuse.gocryptfs rw 0 0\n", encoding="utf-8")
             self.assertTrue(is_vault_mounted(mp, cipher_ours, proc_mounts_path=proc_mounts))
+
+            # Stacked mount: our vault underneath, foreign filesystem mounted ON TOP!
+            # Must inspect only the active (topmost) mount exposed at mp -> False.
+            proc_mounts.write_text(
+                f"{ours_esc} {mp_esc} fuse.gocryptfs rw 0 0\n"
+                f"/dev/sdb1 {mp_esc} ext4 rw 0 0\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(is_vault_mounted(mp, cipher_ours, proc_mounts_path=proc_mounts))
+
+            # Stacked mount: our vault underneath, ANOTHER gocryptfs vault mounted ON TOP -> False.
+            proc_mounts.write_text(
+                f"{ours_esc} {mp_esc} fuse.gocryptfs rw 0 0\n"
+                f"{other_esc} {mp_esc} fuse.gocryptfs rw 0 0\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(is_vault_mounted(mp, cipher_ours, proc_mounts_path=proc_mounts))
+            self.assertTrue(is_vault_mounted(mp, cipher_other, proc_mounts_path=proc_mounts))
+
+            # Stacked mount via /proc/self/mountinfo (also verifies active st_dev!)
+            st = os.stat(mp)
+            actual_dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+            mountinfo = root / "mountinfo"
+
+            # Vault active and matching st_dev -> True
+            mountinfo.write_text(
+                f"101 40 {actual_dev} / {mp_esc} rw - fuse.gocryptfs {ours_esc} rw\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(is_vault_mounted(mp, cipher_ours, mountinfo_path=mountinfo))
+
+            # Stacked mount (mount_id 102 with parent_id 101) obscures vault 101 -> False
+            mountinfo.write_text(
+                f"101 40 0:999 / {mp_esc} rw - fuse.gocryptfs {ours_esc} rw\n"
+                f"102 101 {actual_dev} / {mp_esc} rw - tmpfs tmpfs rw\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(is_vault_mounted(mp, cipher_ours, mountinfo_path=mountinfo))
+
+            # Ancestor overmount: mountinfo lists vault on 0:999, but os.stat(mp).st_dev differs -> False
+            mountinfo.write_text(
+                f"101 40 0:999 / {mp_esc} rw - fuse.gocryptfs {ours_esc} rw\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(is_vault_mounted(mp, cipher_ours, mountinfo_path=mountinfo))
+
+    @unittest.skipUnless(is_gocryptfs_available(), "gocryptfs/fusermount3 not installed")
+    def test_fsync_failure_aborts_before_deleting_plaintext_originals(self) -> None:
+        seq = [Milestone("spell_cast", "recall")]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            folders_dir = root / "store"
+            target_dir = root / "Important"
+            (target_dir / "nested").mkdir(parents=True)
+            (target_dir / "keep.txt").write_text("must survive fsync failure", encoding="utf-8")
+            (target_dir / "nested" / "deep.txt").write_text("deep file", encoding="utf-8")
+
+            # Simulate an I/O error during os.fsync while flushing encrypted backing files/dirs
+            with mock.patch("os.fsync", side_effect=OSError("simulated fsync EIO")):
+                with self.assertRaises(OSError):
+                    create_folder_vault(
+                        mount_path_raw=str(target_dir),
+                        milestones=seq,
+                        passphrase="secret-pass",
+                        adapter="openmw",
+                        folders_dir=folders_dir,
+                        iterations=1,
+                        memory_kb=8192,
+                        lanes=1,
+                    )
+
+            # Plaintext originals MUST remain 100% intact and uncommitted vault cleaned up!
+            self.assertEqual((target_dir / "keep.txt").read_text(encoding="utf-8"), "must survive fsync failure")
+            self.assertEqual((target_dir / "nested" / "deep.txt").read_text(encoding="utf-8"), "deep file")
+            self.assertEqual(list_folder_vaults(folders_dir), [])
 
     @unittest.skipUnless(is_gocryptfs_available(), "gocryptfs/fusermount3 not installed")
     def test_create_failure_before_commit_preserves_originals(self) -> None:
