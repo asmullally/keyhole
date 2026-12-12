@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hmac
 import json
 import os
 import shutil
@@ -587,22 +588,115 @@ def cmd_lock_all(_args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_trust_adapter(args: argparse.Namespace) -> int:
-    ensure_dirs()
-    cfg = load_config()
+def cmd_inspect_adapter(args: argparse.Namespace) -> int:
     try:
         adapter = get_adapter(args.adapter_id)
     except KeyError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}))
         return 1
     if not isinstance(adapter, DropinAdapter):
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "id": adapter.adapter_id,
+                    "name": adapter.display_name,
+                    "is_dropin": False,
+                    "source_dir": "",
+                    "commands_summary": "",
+                    "fingerprint": "",
+                }
+            )
+        )
+        return 0
+    try:
+        actual_dir = str(adapter.adapter_dir.resolve())
+        fp = adapter.compute_fingerprint()
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "id": adapter.adapter_id, "error": str(exc)}))
+        return 1
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "id": adapter.adapter_id,
+                "name": adapter.display_name,
+                "is_dropin": True,
+                "source_dir": actual_dir,
+                "commands_summary": adapter.commands_summary,
+                "fingerprint": fp,
+            }
+        )
+    )
+    return 0
+
+
+def cmd_trust_adapter(args: argparse.Namespace) -> int:
+    ensure_dirs()
+    cfg = load_config()
+    has_binding = args.expected_path is not None or args.expected_fingerprint is not None
+    try:
+        adapter = get_adapter(args.adapter_id)
+    except KeyError as exc:
+        payload: dict[str, Any] = {"ok": False, "error": str(exc)}
+        if has_binding:
+            payload["changed"] = True
+            payload["source_dir"] = ""
+            payload["fingerprint"] = ""
+        print(json.dumps(payload))
+        return 1
+    if not isinstance(adapter, DropinAdapter):
         print(json.dumps({"ok": True, "id": adapter.adapter_id, "message": "Built-in adapter is already trusted"}))
         return 0
     try:
+        actual_dir = str(adapter.adapter_dir.resolve())
         fp = adapter.compute_fingerprint()
     except (OSError, ValueError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}))
+        payload = {"ok": False, "id": adapter.adapter_id, "error": str(exc)}
+        if has_binding:
+            payload["changed"] = True
+            payload["source_dir"] = ""
+            payload["fingerprint"] = ""
+        print(json.dumps(payload))
         return 1
+
+    if args.expected_path is not None:
+        expected_dir = str(Path(args.expected_path).resolve()) if args.expected_path else ""
+        if not expected_dir or actual_dir != expected_dir:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "changed": True,
+                        "id": adapter.adapter_id,
+                        "name": adapter.display_name,
+                        "source_dir": actual_dir,
+                        "commands_summary": adapter.commands_summary,
+                        "fingerprint": fp,
+                        "error": "Adapter path changed before approval — review the updated details and confirm again.",
+                    }
+                )
+            )
+            return 1
+
+    if args.expected_fingerprint is not None:
+        if not args.expected_fingerprint or not hmac.compare_digest(fp, str(args.expected_fingerprint)):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "changed": True,
+                        "id": adapter.adapter_id,
+                        "name": adapter.display_name,
+                        "source_dir": actual_dir,
+                        "commands_summary": adapter.commands_summary,
+                        "fingerprint": fp,
+                        "error": "Adapter content changed on disk before approval — review the updated SHA-256 and confirm again.",
+                    }
+                )
+            )
+            return 1
+
     cfg.trust_adapter(adapter.adapter_id, fp)
     save_config(cfg)
     print(
@@ -610,6 +704,7 @@ def cmd_trust_adapter(args: argparse.Namespace) -> int:
             {
                 "ok": True,
                 "id": adapter.adapter_id,
+                "source_dir": actual_dir,
                 "fingerprint": fp,
                 "message": f"Trusted drop-in adapter '{adapter.display_name}'",
             }
@@ -704,8 +799,13 @@ def build_parser() -> argparse.ArgumentParser:
     uf_p = sub.add_parser("unencrypt-folder", help="Permanently restore an unlocked folder to plaintext and delete its vault")
     uf_p.add_argument("slug")
 
+    ia_p = sub.add_parser("inspect-adapter", help="Inspect a drop-in adapter and compute its SHA-256 fingerprint on demand")
+    ia_p.add_argument("adapter_id")
+
     ta_p = sub.add_parser("trust-adapter", help="Explicitly trust a discovered drop-in adapter by SHA-256 fingerprint")
     ta_p.add_argument("adapter_id")
+    ta_p.add_argument("--expected-path", default=None, help="Require adapter directory path to match before approving")
+    ta_p.add_argument("--expected-fingerprint", default=None, help="Require SHA-256 fingerprint to match before approving")
 
     uta_p = sub.add_parser("untrust-adapter", help="Revoke trust for a drop-in adapter")
     uta_p.add_argument("adapter_id")
@@ -730,6 +830,7 @@ def main(argv: list[str] | None = None) -> int:
         "unlock-session": cmd_unlock_session,
         "lock-folder": cmd_lock_folder,
         "unencrypt-folder": cmd_unencrypt_folder,
+        "inspect-adapter": cmd_inspect_adapter,
         "trust-adapter": cmd_trust_adapter,
         "untrust-adapter": cmd_untrust_adapter,
         "lock-all": cmd_lock_all,

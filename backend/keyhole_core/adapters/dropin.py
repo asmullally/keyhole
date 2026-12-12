@@ -65,8 +65,10 @@ _DISALLOWED_WRAPPERS = frozenset(
 
 # Resource bounds for discovery and streaming fingerprint computation.
 MAX_DISCOVERED_ADAPTERS = 64
+MAX_DISCOVERY_ENTRIES = 128
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_ADAPTER_DEPTH = 8
+MAX_ADAPTER_ENTRIES = 512
 MAX_ADAPTER_FILES = 256
 MAX_ADAPTER_FILE_BYTES = 4 * 1024 * 1024
 MAX_ADAPTER_TOTAL_BYTES = 16 * 1024 * 1024
@@ -222,6 +224,7 @@ def compute_adapter_fingerprint(
     manifest: dict[str, Any] | None = None,
     *,
     max_depth: int = MAX_ADAPTER_DEPTH,
+    max_entries: int = MAX_ADAPTER_ENTRIES,
     max_files: int = MAX_ADAPTER_FILES,
     max_file_bytes: int = MAX_ADAPTER_FILE_BYTES,
     max_total_bytes: int = MAX_ADAPTER_TOTAL_BYTES,
@@ -229,8 +232,9 @@ def compute_adapter_fingerprint(
     """Compute a deterministic SHA-256 fingerprint over the entire adapter directory tree.
 
     Streams every regular file from verified O_NOFOLLOW|O_NONBLOCK file descriptors
-    under strict depth, file-count, per-file byte, and total byte limits so untrusted
-    or pathological directories cannot exhaust memory or hang on special files/FIFOs.
+    under strict depth, total-entry (files + directories), file-count, per-file byte,
+    and total byte limits applied while enumerating (before sorting) so untrusted or
+    pathological directories cannot exhaust memory or stall the helper.
     Also pins the resolved executable paths of probe_cmd and launch_cmd.
     """
     if manifest_path.parent.is_symlink() or manifest_path.is_symlink():
@@ -255,15 +259,29 @@ def compute_adapter_fingerprint(
                 h.update(str(exe).encode("utf-8"))
                 h.update(b"\x00")
 
+    entry_count = 0
     file_count = 0
     total_bytes = 0
 
     def _walk_dir_fd(dir_fd: int, rel_prefix: str, depth: int) -> None:
-        nonlocal file_count, total_bytes
+        nonlocal entry_count, file_count, total_bytes
         if depth > max_depth:
             raise ValueError(f"Adapter directory exceeds maximum depth ({max_depth})")
 
-        for name in sorted(os.listdir(dir_fd)):
+        # Enforce total entry budget (files + directories + other entries) while enumerating,
+        # BEFORE sorting, so massive directories cannot exhaust memory before hitting the cap.
+        names: list[str] = []
+        with os.scandir(dir_fd) as it:
+            for dirent in it:
+                entry_count += 1
+                if entry_count > max_entries:
+                    raise ValueError(
+                        f"Adapter directory exceeds maximum entry count ({max_entries})"
+                    )
+                names.append(dirent.name)
+        names.sort()
+
+        for name in names:
             rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
             lst = os.lstat(name, dir_fd=dir_fd)
             if stat.S_ISLNK(lst.st_mode):
@@ -611,18 +629,32 @@ def discover_dropin_adapters(
     *,
     reserved_ids: set[str] | frozenset[str] = frozenset(),
     max_adapters: int = MAX_DISCOVERED_ADAPTERS,
+    max_entries: int = MAX_DISCOVERY_ENTRIES,
 ) -> dict[str, DropinAdapter]:
     root = adapters_dir if adapters_dir is not None else USER_ADAPTERS_DIR
     discovered: dict[str, DropinAdapter] = {}
-    if not root.is_dir() or root.is_symlink():
+    if root.is_symlink() or not root.is_dir():
         return discovered
-    scanned = 0
-    for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-        if scanned >= max_adapters:
-            break
-        if entry.is_symlink() or not entry.is_dir():
-            continue
-        scanned += 1
+
+    # Bound total enumerated entries BEFORE sorting so huge directories cannot stall status.
+    candidate_dirs: list[Path] = []
+    seen_entries = 0
+    try:
+        with os.scandir(root) as it:
+            for dirent in it:
+                seen_entries += 1
+                if seen_entries > max_entries:
+                    break
+                if dirent.is_symlink() or not dirent.is_dir(follow_symlinks=False):
+                    continue
+                candidate_dirs.append(Path(dirent.path))
+                if len(candidate_dirs) >= max_adapters:
+                    break
+    except OSError:
+        return discovered
+
+    candidate_dirs.sort(key=lambda p: p.name.lower())
+    for entry in candidate_dirs:
         manifest_path = entry / "adapter.json"
         if manifest_path.is_symlink() or not manifest_path.is_file():
             continue

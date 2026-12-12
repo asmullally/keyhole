@@ -83,6 +83,10 @@ BarWidget {
   property string trustAdapterDir: ""
   property string trustAdapterCommands: ""
   property string trustAdapterFingerprint: ""
+  property string trustAdapterRawDir: ""
+  property string trustAdapterRawFingerprint: ""
+  property bool trustAdapterLoading: false
+  property string trustAdapterNotice: ""
 
   readonly property bool isBusy: sessionPhase !== "idle"
   readonly property bool isActiveChallenge: sessionPhase === "loading" || sessionPhase === "playing" || sessionPhase === "password"
@@ -231,22 +235,46 @@ BarWidget {
   }
 
   function requestTrustAdapter(adapterObj) {
-    if (!adapterObj || !adapterObj.id) return
+    if (!adapterObj || !adapterObj.id || inspectAdapterProc.running || folderActionProc.running) return
     root.popupOpen = false
     root.trustAdapterId = String(adapterObj.id)
     root.trustAdapterName = Model.neutralizeMarkup(adapterObj.name || adapterObj.id, 60)
     root.trustAdapterDir = Model.neutralizeMarkup(adapterObj.source_dir || "", 140)
     root.trustAdapterCommands = Model.neutralizeMarkup(adapterObj.commands_summary || "", 160)
-    root.trustAdapterFingerprint = Model.neutralizeMarkup(adapterObj.fingerprint || "", 80)
+    root.trustAdapterFingerprint = ""
+    root.trustAdapterRawDir = ""
+    root.trustAdapterRawFingerprint = ""
+    root.trustAdapterNotice = ""
+    root.trustAdapterLoading = true
     root.sessionPhase = "confirm-trust-adapter"
+    inspectAdapterProc.command = [root.cliBin, "inspect-adapter", root.trustAdapterId]
+    inspectAdapterProc.running = true
+  }
+
+  function cancelTrustAdapter() {
+    root.trustAdapterId = ""
+    root.trustAdapterRawDir = ""
+    root.trustAdapterRawFingerprint = ""
+    root.trustAdapterFingerprint = ""
+    root.trustAdapterNotice = ""
+    root.trustAdapterLoading = false
+    root.sessionPhase = "idle"
   }
 
   function confirmTrustAdapter() {
-    if (folderActionProc.running || !root.trustAdapterId) return
-    const id = root.trustAdapterId
-    root.trustAdapterId = ""
-    root.sessionPhase = "idle"
-    folderActionProc.command = [root.cliBin, "trust-adapter", id]
+    if (folderActionProc.running || root.trustAdapterLoading) return
+    if (!root.trustAdapterId || !root.trustAdapterRawDir || !root.trustAdapterRawFingerprint) return
+    root.trustAdapterLoading = true
+    root.trustAdapterNotice = ""
+    folderActionProc.command = [
+      root.cliBin,
+      "trust-adapter",
+      root.trustAdapterId,
+      "--expected-path",
+      root.trustAdapterRawDir,
+      "--expected-fingerprint",
+      root.trustAdapterRawFingerprint
+    ]
     folderActionProc.running = true
   }
 
@@ -504,16 +532,71 @@ BarWidget {
   }
 
   Process {
+    id: inspectAdapterProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        root.trustAdapterLoading = false
+        const res = Model.parseJsonSafe(String(text || ""))
+        if (root.sessionPhase !== "confirm-trust-adapter") return
+        if (res && res.id && String(res.id) !== root.trustAdapterId) return
+        if (res && res.ok && res.source_dir && res.fingerprint) {
+          root.trustAdapterName = Model.neutralizeMarkup(res.name || root.trustAdapterId, 60)
+          root.trustAdapterDir = Model.neutralizeMarkup(String(res.source_dir), 140)
+          root.trustAdapterCommands = Model.neutralizeMarkup(String(res.commands_summary || ""), 160)
+          root.trustAdapterFingerprint = Model.neutralizeMarkup(String(res.fingerprint), 80)
+          root.trustAdapterRawDir = String(res.source_dir)
+          root.trustAdapterRawFingerprint = String(res.fingerprint)
+          root.trustAdapterNotice = ""
+        } else {
+          root.trustAdapterRawDir = ""
+          root.trustAdapterRawFingerprint = ""
+          root.trustAdapterFingerprint = ""
+          root.trustAdapterNotice = Model.neutralizeMarkup((res && res.error) || "Failed to inspect adapter.", 180)
+        }
+      }
+    }
+  }
+
+  Process {
     id: folderActionProc
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        root.trustAdapterLoading = false
         const res = Model.parseJsonSafe(String(text || ""))
+        if (res && res.changed) {
+          root.sessionPhase = "confirm-trust-adapter"
+          if (res.name) root.trustAdapterName = Model.neutralizeMarkup(String(res.name), 60)
+          if (res.source_dir && res.fingerprint) {
+            root.trustAdapterDir = Model.neutralizeMarkup(String(res.source_dir), 140)
+            root.trustAdapterCommands = Model.neutralizeMarkup(String(res.commands_summary || ""), 160)
+            root.trustAdapterFingerprint = Model.neutralizeMarkup(String(res.fingerprint), 80)
+            root.trustAdapterRawDir = String(res.source_dir)
+            root.trustAdapterRawFingerprint = String(res.fingerprint)
+          } else {
+            root.trustAdapterRawDir = ""
+            root.trustAdapterRawFingerprint = ""
+            root.trustAdapterFingerprint = ""
+          }
+          root.trustAdapterNotice = Model.neutralizeMarkup(String(res.error || "Adapter changed before approval — review and confirm again."), 180)
+          root.refreshStatus()
+          return
+        }
         if (res && res.ok) {
+          if (root.sessionPhase === "confirm-trust-adapter") {
+            root.cancelTrustAdapter()
+          }
           const msg = res.message ? String(res.message) : "Folders sealed."
           sendNotification(strings.t("title"), msg)
         } else if (res && res.error) {
-          sendNotification(strings.t("title"), String(res.error))
+          if (root.sessionPhase === "confirm-trust-adapter") {
+            root.trustAdapterRawDir = ""
+            root.trustAdapterRawFingerprint = ""
+            root.trustAdapterNotice = Model.neutralizeMarkup(String(res.error), 180)
+          } else {
+            sendNotification(strings.t("title"), String(res.error))
+          }
         }
         root.refreshStatus()
       }
@@ -1678,23 +1761,34 @@ BarWidget {
                 spacing: Style.space(4)
                 Text { textFormat: Text.PlainText; width: parent.width; wrapMode: Text.WrapAnywhere; text: "Path: " + root.trustAdapterDir; color: Commons.Color.menu.text; opacity: 0.8; font.family: Style.font.family; font.pixelSize: Style.font.bodySmall }
                 Text { textFormat: Text.PlainText; width: parent.width; wrapMode: Text.WrapAnywhere; text: root.trustAdapterCommands; color: Commons.Color.menu.text; opacity: 0.8; font.family: Style.font.family; font.pixelSize: Style.font.bodySmall }
-                Text { textFormat: Text.PlainText; width: parent.width; wrapMode: Text.WrapAnywhere; text: "SHA-256: " + (root.trustAdapterFingerprint !== "" ? root.trustAdapterFingerprint : "computed and pinned on approval"); color: Commons.Color.accent; font.family: Style.font.family; font.pixelSize: Style.font.bodySmall }
+                Text { textFormat: Text.PlainText; width: parent.width; wrapMode: Text.WrapAnywhere; text: "SHA-256: " + (root.trustAdapterLoading ? "Computing..." : (root.trustAdapterFingerprint !== "" ? root.trustAdapterFingerprint : "Unavailable")); color: Commons.Color.accent; font.family: Style.font.family; font.pixelSize: Style.font.bodySmall }
               }
+            }
+
+            Text {
+              visible: root.trustAdapterNotice !== ""
+              textFormat: Text.PlainText
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: root.trustAdapterNotice
+              color: Commons.Color.polkit.borderError
+              font.family: Style.font.menuFamily; font.pixelSize: Style.font.bodySmall
             }
 
             Row {
               width: parent.width; spacing: Style.space(8)
               Rectangle {
+                readonly property bool canConfirm: !root.trustAdapterLoading && root.trustAdapterRawDir !== "" && root.trustAdapterRawFingerprint !== ""
                 width: (parent.width - Style.space(8)) * 0.62; height: Style.space(34); radius: Style.cornerRadius
-                color: Util.alpha(Commons.Color.accent, 0.85)
-                Text { textFormat: Text.PlainText; anchors.centerIn: parent; text: strings.t("action.confirmTrustAdapter"); color: Commons.Color.menu.text; font.family: Style.font.menuFamily; font.pixelSize: Style.font.body; font.bold: true }
-                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.confirmTrustAdapter() }
+                color: Util.alpha(Commons.Color.accent, canConfirm ? 0.85 : 0.3)
+                Text { textFormat: Text.PlainText; anchors.centerIn: parent; text: strings.t("action.confirmTrustAdapter"); color: Commons.Color.menu.text; opacity: parent.canConfirm ? 1.0 : 0.5; font.family: Style.font.menuFamily; font.pixelSize: Style.font.body; font.bold: true }
+                MouseArea { anchors.fill: parent; enabled: parent.canConfirm; cursorShape: parent.canConfirm ? Qt.PointingHandCursor : Qt.ArrowCursor; onClicked: root.confirmTrustAdapter() }
               }
               Rectangle {
                 width: (parent.width - Style.space(8)) * 0.38; height: Style.space(34); radius: Style.cornerRadius
                 color: Util.alpha(Commons.Color.menu.text, 0.1)
                 Text { textFormat: Text.PlainText; anchors.centerIn: parent; text: strings.t("action.cancel"); color: Commons.Color.menu.text; font.family: Style.font.menuFamily; font.pixelSize: Style.font.body }
-                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.sessionPhase = "idle" }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.cancelTrustAdapter() }
               }
             }
           }

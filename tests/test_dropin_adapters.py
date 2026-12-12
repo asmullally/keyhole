@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -415,6 +416,179 @@ class TestDropinAdapters(unittest.TestCase):
             # Within limits succeeds
             fp = compute_adapter_fingerprint(manifest_path)
             self.assertEqual(len(fp), 64)
+
+    def test_entry_budget_counts_directories_and_stops_enumeration_before_sorting(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            adapters_dir = root / "adapters"
+            # 1. Fingerprint total entry budget counts empty directories and stops scanning early
+            dir_bomb = adapters_dir / "dir-bomb"
+            dir_bomb.mkdir(parents=True)
+            manifest_path = dir_bomb / "adapter.json"
+            manifest_path.write_text(
+                json.dumps({"schemaVersion": 1, "id": "dir-bomb", "launch_cmd": ["true"]}),
+                encoding="utf-8",
+            )
+            for i in range(40):
+                (dir_bomb / f"empty_{i:02d}").mkdir()
+
+            yielded_fp = 0
+            orig_scandir = os.scandir
+
+            def counting_scandir(path):
+                cm = orig_scandir(path)
+
+                class _CountingIter:
+                    def __enter__(self):
+                        self._it = cm.__enter__()
+                        return self
+
+                    def __exit__(self, *exc):
+                        return cm.__exit__(*exc)
+
+                    def __iter__(self):
+                        return self
+
+                    def __next__(self):
+                        nonlocal yielded_fp
+                        item = next(self._it)
+                        yielded_fp += 1
+                        return item
+
+                return _CountingIter()
+
+            with mock.patch("os.scandir", side_effect=counting_scandir):
+                with self.assertRaises(ValueError) as ctx:
+                    compute_adapter_fingerprint(manifest_path, max_entries=5, max_files=256)
+            self.assertIn("entry count", str(ctx.exception).lower())
+            # Stopped right after entry #6 instead of consuming all 41 entries!
+            self.assertEqual(yielded_fp, 6)
+
+            # 2. Discovery enforces max_entries while enumerating BEFORE sorting
+            for i in range(40):
+                (adapters_dir / f"junk_{i:02d}.txt").write_text("x", encoding="utf-8")
+
+            yielded_disc = 0
+
+            def counting_scandir_disc(path):
+                cm = orig_scandir(path)
+
+                class _CountingIter:
+                    def __enter__(self):
+                        self._it = cm.__enter__()
+                        return self
+
+                    def __exit__(self, *exc):
+                        return cm.__exit__(*exc)
+
+                    def __iter__(self):
+                        return self
+
+                    def __next__(self):
+                        nonlocal yielded_disc
+                        item = next(self._it)
+                        yielded_disc += 1
+                        return item
+
+                return _CountingIter()
+
+            with mock.patch("os.scandir", side_effect=counting_scandir_disc):
+                discover_dropin_adapters(adapters_dir, max_entries=5, max_adapters=64)
+            self.assertEqual(yielded_disc, 6)
+
+    def test_cli_trust_adapter_binds_expected_path_and_fingerprint(self) -> None:
+        cli_bin = REPO_ROOT / "backend" / "keyhole"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            xdg_cfg = root / "config"
+            xdg_data = root / "data"
+            xdg_state = root / "state"
+            adapter_dir = xdg_cfg / "keyhole" / "adapters" / "bound-game"
+            adapter_dir.mkdir(parents=True)
+
+            launcher = adapter_dir / "launch.py"
+            launcher.write_text("print('v1')\n", encoding="utf-8")
+            (adapter_dir / "adapter.json").write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "id": "bound-game",
+                        "name": "Bound Game",
+                        "launch_cmd": ["/usr/bin/python3", "launch.py"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["XDG_CONFIG_HOME"] = str(xdg_cfg)
+            env["XDG_DATA_HOME"] = str(xdg_data)
+            env["XDG_STATE_HOME"] = str(xdg_state)
+
+            def run_cli(*args: str) -> tuple[int, dict]:
+                proc = subprocess.run(
+                    ["/usr/bin/python3", str(cli_bin), *args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+                return proc.returncode, json.loads(proc.stdout)
+
+            # 1. Inspect adapter on demand to obtain path + SHA-256
+            rc, inspected = run_cli("inspect-adapter", "bound-game")
+            self.assertEqual(rc, 0, inspected)
+            self.assertTrue(inspected["ok"])
+            old_dir = inspected["source_dir"]
+            old_fp = inspected["fingerprint"]
+            self.assertEqual(old_dir, str(adapter_dir.resolve()))
+            self.assertEqual(len(old_fp), 64)
+
+            # 2. Content changes before user clicks Approve -> MUST refuse with changed=True & new fp!
+            launcher.write_text("print('v2-tampered')\n", encoding="utf-8")
+            rc, res_fp_changed = run_cli(
+                "trust-adapter",
+                "bound-game",
+                "--expected-path",
+                old_dir,
+                "--expected-fingerprint",
+                old_fp,
+            )
+            self.assertEqual(rc, 1)
+            self.assertFalse(res_fp_changed["ok"])
+            self.assertTrue(res_fp_changed["changed"])
+            new_fp = res_fp_changed["fingerprint"]
+            self.assertNotEqual(new_fp, old_fp)
+
+            # 3. Adapter moves to a different directory path -> MUST refuse with changed=True & new path!
+            moved_dir = xdg_cfg / "keyhole" / "adapters" / "bound-game-moved"
+            adapter_dir.rename(moved_dir)
+            rc, res_path_changed = run_cli(
+                "trust-adapter",
+                "bound-game",
+                "--expected-path",
+                old_dir,
+                "--expected-fingerprint",
+                new_fp,
+            )
+            self.assertEqual(rc, 1)
+            self.assertFalse(res_path_changed["ok"])
+            self.assertTrue(res_path_changed["changed"])
+            new_dir = res_path_changed["source_dir"]
+            self.assertEqual(new_dir, str(moved_dir.resolve()))
+
+            # 4. Re-confirming with the updated path AND updated SHA-256 succeeds!
+            rc, res_ok = run_cli(
+                "trust-adapter",
+                "bound-game",
+                "--expected-path",
+                new_dir,
+                "--expected-fingerprint",
+                res_path_changed["fingerprint"],
+            )
+            self.assertEqual(rc, 0, res_ok)
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual(res_ok["fingerprint"], res_path_changed["fingerprint"])
 
 
 if __name__ == "__main__":
