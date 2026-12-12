@@ -105,6 +105,63 @@ _chown_symlink_root() {
   fi
 }
 
+# Atomically install a regular file with full file + parent-directory fsync durability barrier.
+install_file_durable() {
+  local mode="$1"
+  local src="$2"
+  local dst="$3"
+  [[ -f $src && ! -L $src ]] || { echo "Durable install failed: missing regular source $src" >&2; return 1; }
+  local dst_dir
+  dst_dir="$(dirname "$dst")"
+  [[ -d $dst_dir && ! -L $dst_dir ]] || { echo "Durable install failed: missing directory $dst_dir" >&2; return 1; }
+  if [[ -L $dst ]]; then
+    echo "Durable install failed: refusing symlink destination $dst" >&2
+    return 1
+  fi
+  /usr/bin/python3 -I -B - "$mode" "$src" "$dst" <<'PY' || return 1
+import os, stat, sys
+from pathlib import Path
+
+mode = int(sys.argv[1], 8)
+src = Path(sys.argv[2])
+dst = Path(sys.argv[3])
+
+src_fd = os.open(str(src), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+try:
+    st = os.fstat(src_fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Source is not a regular file: {src}")
+    data = os.read(src_fd, st.st_size + 1)
+finally:
+    os.close(src_fd)
+
+tmp = dst.with_name(f".{dst.name}.new.{os.getpid()}")
+tmp_fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), mode)
+try:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(tmp_fd, view[written:])
+        if n <= 0:
+            raise OSError(f"Short write installing {dst}")
+        written += n
+    os.fchmod(tmp_fd, mode)
+    if os.geteuid() == 0:
+        os.fchown(tmp_fd, 0, 0)
+    os.fsync(tmp_fd)
+finally:
+    os.close(tmp_fd)
+
+os.replace(str(tmp), str(dst))
+dfd = os.open(str(dst.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+try:
+    os.fsync(dfd)
+finally:
+    os.close(dfd)
+PY
+  return 0
+}
+
 install_sudoers_file() {
   local content="$1"
   local target="$2"
@@ -692,6 +749,14 @@ _atomic_switch_current() {
   ln -s "$target_rel" "$tmp_link" || return 1
   _chown_symlink_root "$tmp_link" || { rm -f "$tmp_link"; return 1; }
   mv -Tf "$tmp_link" "$LIB_DST/current" || { rm -f "$tmp_link"; return 1; }
+  /usr/bin/python3 -I -B - "$LIB_DST" <<'PY' || return 1
+import os, sys
+dfd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+try:
+    os.fsync(dfd)
+finally:
+    os.close(dfd)
+PY
   return 0
 }
 
@@ -836,7 +901,7 @@ coordinated_upgrade_stack() {
   # 3. Snapshot prior live state (prior release + backup retained until activation or rollback is verified).
   local had_current=0 prev_current_target="" prev_rel_abs=""
   local had_elevate=0 had_cli=0 had_pub=0 had_sudoers=0 had_strict=0 had_legacy_core=0 had_vault=0
-  local need_dispatcher_install=0 strict_suspended=0 vault_promoted=0 has_union_pub=0
+  local need_dispatcher_install=0 strict_suspended=0 vault_promotion_attempted=0 vault_promoted=0 has_union_pub=0
 
   if [[ -L "$LIB_DST/current" ]]; then
     prev_current_target="$(readlink "$LIB_DST/current")" || { rm -rf "$stage" "$backup" "$new_rel"; return 1; }
@@ -886,23 +951,40 @@ coordinated_upgrade_stack() {
     need_dispatcher_install=1
   fi
 
-  # Verified rollback: checks EVERY restore step (never ignores failures), preserves working
-  # recovery keys across vault restoration, and retains $backup + prior release unless rollback
-  # completes cleanly AND passes verification (including vault-to-key correspondence).
+  # Verified rollback: checks EVERY restore step (never ignores failures), keeps transitional
+  # union keys durably installed until the actual on-disk vault generation is verified restored,
+  # and retains $backup + prior release unless rollback completes cleanly AND passes verification.
   _rollback_upgrade() {
     echo "Upgrade failed — attempting verified rollback to previous Keyhole stack." >&2
     rm -f "$ELEVATE_DST.new" "$CLI_DST.new" "$AUTH_PUB_DST.new" "$SUDOERS_BASE.new" "$SUDOERS_STRICT.new"
     local rollback_ok=1
+    local vault_matches_prior=1
 
-    # Keep transitional union keys active while restoring vault.enc so recovery stays valid if interrupted.
-    if [[ $vault_promoted -eq 1 ]]; then
+    # Whenever vault promotion was attempted (even if promote_user_vault_atomically failed on dir
+    # fsync AFTER os.replace!), ensure transitional union keys stay durably active while we inspect
+    # and restore the actual on-disk vault generation. Never narrow authorized.pub back to old keys
+    # unless the on-disk vault is verified to match the prior generation!
+    if [[ $vault_promotion_attempted -eq 1 ]]; then
       if [[ $has_union_pub -eq 1 ]]; then
-        (_install_file 0644 "$stage/authorized.pub.union" "$AUTH_PUB_DST.new" && mv -f "$AUTH_PUB_DST.new" "$AUTH_PUB_DST") || rollback_ok=0
+        install_file_durable 0644 "$stage/authorized.pub.union" "$AUTH_PUB_DST" || rollback_ok=0
       fi
       if [[ $had_vault -eq 1 ]]; then
-        promote_user_vault_atomically "$backup/vault.enc" "$vault_dst" "$target_user" || rollback_ok=0
+        if ! cmp -s "$backup/vault.enc" "$vault_dst" 2>/dev/null; then
+          promote_user_vault_atomically "$backup/vault.enc" "$vault_dst" "$target_user" || rollback_ok=0
+        fi
+        if [[ $rollback_ok -ne 1 ]] || ! cmp -s "$backup/vault.enc" "$vault_dst" 2>/dev/null ||
+           ([[ $had_pub -eq 1 ]] && ! validate_vault_matches_authorized_pub "$backup/authorized.pub" "$vault_dst" 2>/dev/null); then
+          vault_matches_prior=0
+          rollback_ok=0
+        fi
       else
-        rm -f "$vault_dst" || rollback_ok=0
+        if [[ -e $vault_dst ]]; then
+          rm -f "$vault_dst" || rollback_ok=0
+        fi
+        if [[ -e $vault_dst ]]; then
+          vault_matches_prior=0
+          rollback_ok=0
+        fi
       fi
     fi
 
@@ -914,28 +996,32 @@ coordinated_upgrade_stack() {
 
     if [[ $need_dispatcher_install -eq 1 ]]; then
       if [[ $had_elevate -eq 1 ]]; then
-        (_install_file 0755 "$backup/keyhole-elevate" "$ELEVATE_DST.new" && mv -f "$ELEVATE_DST.new" "$ELEVATE_DST") || rollback_ok=0
+        install_file_durable 0755 "$backup/keyhole-elevate" "$ELEVATE_DST" || rollback_ok=0
       else
         rm -f "$ELEVATE_DST" || rollback_ok=0
       fi
       if [[ $had_cli -eq 1 ]]; then
-        (_install_file 0755 "$backup/keyhole" "$CLI_DST.new" && mv -f "$CLI_DST.new" "$CLI_DST") || rollback_ok=0
+        install_file_durable 0755 "$backup/keyhole" "$CLI_DST" || rollback_ok=0
       else
         rm -f "$CLI_DST" || rollback_ok=0
       fi
     fi
 
-    if [[ -n $pub_src ]]; then
+    # Only remove the new key set (narrowing authorized.pub back to $backup/authorized.pub)
+    # AFTER verifying the actual on-disk vault matches the prior generation!
+    if [[ -n $pub_src && $vault_matches_prior -eq 1 ]]; then
       if [[ $had_pub -eq 1 ]]; then
-        (_install_file 0644 "$backup/authorized.pub" "$AUTH_PUB_DST.new" && mv -f "$AUTH_PUB_DST.new" "$AUTH_PUB_DST") || rollback_ok=0
+        install_file_durable 0644 "$backup/authorized.pub" "$AUTH_PUB_DST" || rollback_ok=0
       else
         rm -f "$AUTH_PUB_DST" || rollback_ok=0
       fi
+    elif [[ -n $pub_src && $vault_matches_prior -ne 1 ]]; then
+      echo "On-disk vault generation could not be restored to prior keys; preserving transitional union keys in $AUTH_PUB_DST." >&2
     fi
 
     if [[ -n $base_rule ]]; then
       if [[ $had_sudoers -eq 1 ]]; then
-        (_install_file 0440 "$backup/sudoers-base" "$SUDOERS_BASE.new" && mv -f "$SUDOERS_BASE.new" "$SUDOERS_BASE") || rollback_ok=0
+        install_file_durable 0440 "$backup/sudoers-base" "$SUDOERS_BASE" || rollback_ok=0
       else
         rm -f "$SUDOERS_BASE" || rollback_ok=0
       fi
@@ -1028,28 +1114,38 @@ coordinated_upgrade_stack() {
   fi
   if [[ $commit_ok -eq 1 && -n $pub_src ]]; then
     if [[ -n $pending_vault ]]; then
-      # Phase 5b: install transitional union keys (old U new) BEFORE promoting vault.enc.pending.
+      # Phase 5b: DURABLY install transitional union keys (old U new, file + dir fsync barrier)
+      # BEFORE attempting to promote vault.enc.pending -> vault.enc.
       if [[ $has_union_pub -eq 1 ]]; then
-        if ! (_install_file 0644 "$stage/authorized.pub.union" "$AUTH_PUB_DST.new" && mv -f "$AUTH_PUB_DST.new" "$AUTH_PUB_DST"); then
+        if ! install_file_durable 0644 "$stage/authorized.pub.union" "$AUTH_PUB_DST"; then
           commit_ok=0
         fi
       else
-        if ! (_install_file 0644 "$pub_src" "$AUTH_PUB_DST.new" && mv -f "$AUTH_PUB_DST.new" "$AUTH_PUB_DST"); then
+        if ! install_file_durable 0644 "$pub_src" "$AUTH_PUB_DST"; then
           commit_ok=0
         fi
       fi
-      # Phase 5c: durably promote vault.enc.pending -> vault.enc while BOTH old and new keys are authorized.
+      # Phase 5c: durably promote vault.enc.pending -> vault.enc while BOTH key sets are durable.
+      # Mark vault_promotion_attempted BEFORE calling promote so any post-replace fsync failure
+      # is still inspected and restored by rollback!
       if [[ $commit_ok -eq 1 ]]; then
+        vault_promotion_attempted=1
         if promote_user_vault_atomically "$pending_vault" "$vault_dst" "$target_user"; then
           vault_promoted=1
         else
           commit_ok=0
         fi
       fi
+      # Verify the actual on-disk vault generation matches $pub_src BEFORE removing old keys!
+      if [[ $commit_ok -eq 1 ]]; then
+        if ! validate_vault_matches_authorized_pub "$pub_src" "$vault_dst"; then
+          commit_ok=0
+        fi
+      fi
     fi
-    # Phase 5d: atomically install final authorized.pub (new keys matching promoted vault.enc).
+    # Phase 5d: durably install final authorized.pub (new keys matching verified on-disk vault.enc).
     if [[ $commit_ok -eq 1 ]]; then
-      if ! (_install_file 0644 "$pub_src" "$AUTH_PUB_DST.new" && mv -f "$AUTH_PUB_DST.new" "$AUTH_PUB_DST"); then
+      if ! install_file_durable 0644 "$pub_src" "$AUTH_PUB_DST"; then
         commit_ok=0
       fi
     fi

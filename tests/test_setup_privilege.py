@@ -523,6 +523,95 @@ class TestSetupPrivilegeScript(unittest.TestCase):
             self.assertIn(res["primary_public_b64"], pending_pub_text)
             self.assertIn(res["recovery_public_b64"], pending_pub_text)
 
+    def test_post_replace_vault_fsync_failure_restores_vault_or_preserves_union_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = _setup_mock_recovery_stack(root)
+            lib_parent = paths["lib_dst"].parent
+
+            old_vault_text = paths["vault_file"].read_text(encoding="utf-8")
+            old_pub_text = paths["auth_pub"].read_text(encoding="utf-8")
+            old_vault_doc = json.loads(old_vault_text)
+            old_prim = old_vault_doc["primary_public_b64"]
+            old_rec = old_vault_doc["recovery_public_b64"]
+
+            pending_new = paths["user_data_dir"] / "vault.enc.pending"
+            pub_new = root / "pub_new.pub"
+            _, new_prim, new_rec = _make_vault_and_pub(pending_new, pub_new)
+
+            # Case 1: promote_user_vault_atomically replaces vault.enc with vault_B, THEN fails
+            # (simulating directory fsync EIO after os.replace), while rollback restore succeeds.
+            # Rollback MUST detect vault_B on disk, restore vault_A, and verify before narrowing keys.
+            post_replace_fail_once = (
+                '_real_promote="$(declare -f promote_user_vault_atomically)"\n'
+                'eval "${_real_promote/promote_user_vault_atomically/_orig_promote_user_vault_atomically}"\n'
+                '_promote_calls=0\n'
+                'promote_user_vault_atomically() {\n'
+                '  _promote_calls=$((_promote_calls + 1))\n'
+                '  if [[ $_promote_calls -eq 1 ]]; then\n'
+                '    _orig_promote_user_vault_atomically "$@"\n'
+                '    echo "Simulated directory fsync failure AFTER os.replace" >&2\n'
+                '    return 1\n'
+                '  fi\n'
+                '  _orig_promote_user_vault_atomically "$@"\n'
+                '}\n'
+            )
+            res1 = _run_coordinated_upgrade(
+                paths,
+                pub_src=str(pub_new),
+                pending_vault=str(pending_new),
+                extra_bash_before=post_replace_fail_once,
+            )
+            self.assertNotEqual(res1.returncode, 0)
+            self.assertIn("rollback verified", res1.stderr.lower())
+            # vault.enc MUST be restored back to old_vault_text (NOT left at vault_B!)
+            self.assertEqual(paths["vault_file"].read_text(encoding="utf-8"), old_vault_text)
+            self.assertEqual(paths["auth_pub"].read_text(encoding="utf-8"), old_pub_text)
+            self.assertEqual(_run_preflight_in_conditional(paths).returncode, 0)
+
+            # Case 2: promote_user_vault_atomically replaces vault.enc with vault_B and fails,
+            # AND rollback vault restore ALSO fails (leaving vault_B on disk!).
+            # Rollback MUST NOT remove new keys from authorized.pub — transitional union (old U new)
+            # MUST remain installed so vault_B's keys still work, Strict Mode disabled, backup kept!
+            paths["sudoers_strict"].write_text("# strict rule\n", encoding="utf-8")
+            os.chmod(paths["sudoers_strict"], 0o440)
+            post_replace_fail_and_restore_fails = (
+                '_real_promote="$(declare -f promote_user_vault_atomically)"\n'
+                'eval "${_real_promote/promote_user_vault_atomically/_orig_promote_user_vault_atomically}"\n'
+                '_promote_calls=0\n'
+                'promote_user_vault_atomically() {\n'
+                '  _promote_calls=$((_promote_calls + 1))\n'
+                '  if [[ $_promote_calls -eq 1 ]]; then\n'
+                '    _orig_promote_user_vault_atomically "$@"\n'
+                '    return 1\n'
+                '  fi\n'
+                '  echo "Simulated persistent vault restore failure" >&2\n'
+                '  return 1\n'
+                '}\n'
+            )
+            res2 = _run_coordinated_upgrade(
+                paths,
+                pub_src=str(pub_new),
+                pending_vault=str(pending_new),
+                extra_bash_before=post_replace_fail_and_restore_fails,
+            )
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertIn("preserving transitional union keys", res2.stderr.lower())
+            # vault.enc on disk is still vault_B:
+            disk_vault = json.loads(paths["vault_file"].read_text(encoding="utf-8"))
+            self.assertEqual(disk_vault["primary_public_b64"], new_prim)
+            # authorized.pub MUST still include BOTH old AND new key sets (neither removed)!
+            disk_pub = paths["auth_pub"].read_text(encoding="utf-8")
+            self.assertIn(f"{old_prim} primary", disk_pub)
+            self.assertIn(f"{old_rec} recovery", disk_pub)
+            self.assertIn(f"{new_prim} primary", disk_pub)
+            self.assertIn(f"{new_rec} recovery", disk_pub)
+            # Strict Mode MUST be disabled and backup retained!
+            self.assertFalse(paths["sudoers_strict"].exists())
+            self.assertEqual(len(list(lib_parent.glob(".keyhole-backup-*"))), 1)
+            # And because union keys remain installed, verify_recovery_available STILL passes for vault_B!
+            self.assertEqual(_run_preflight_in_conditional(paths).returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
