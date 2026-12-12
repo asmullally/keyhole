@@ -162,6 +162,67 @@ PY
   return 0
 }
 
+# Flush a directory's entries to stable storage; propagates any OSError.
+fsync_dir_strict() {
+  local dir_path="$1"
+  [[ -d $dir_path && ! -L $dir_path ]] || { echo "Durable sync failed: missing directory $dir_path" >&2; return 1; }
+  /usr/bin/python3 -I -B - "$dir_path" <<'PY' || return 1
+import os, sys
+dfd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+try:
+    os.fsync(dfd)
+finally:
+    os.close(dfd)
+PY
+  return 0
+}
+
+# Recursively flush all regular files and directory entries under a tree (bottom-up),
+# plus its parent directory, propagating every traversal, stat, open, or fsync error.
+fsync_tree_strict() {
+  local root_dir="$1"
+  [[ -d $root_dir && ! -L $root_dir ]] || { echo "Durable sync failed: missing directory $root_dir" >&2; return 1; }
+  /usr/bin/python3 -I -B - "$root_dir" <<'PY' || return 1
+import os, stat, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+if root.is_symlink() or not root.is_dir():
+    raise OSError(f"Not a non-symlink directory: {root}")
+
+def _raise(exc: OSError) -> None:
+    raise exc
+
+def _fsync_dir(p: Path) -> None:
+    fd = os.open(str(p), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def _fsync_file(p: Path) -> None:
+    fd = os.open(str(p), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+for dirpath, _dirnames, filenames in os.walk(str(root), topdown=False, followlinks=False, onerror=_raise):
+    cur = Path(dirpath)
+    for fname in filenames:
+        fpath = cur / fname
+        st = os.lstat(fpath)
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(f"Unexpected symlink in durable tree: {fpath}")
+        if stat.S_ISREG(st.st_mode):
+            _fsync_file(fpath)
+    _fsync_dir(cur)
+
+_fsync_dir(root.parent)
+PY
+  return 0
+}
+
 install_sudoers_file() {
   local content="$1"
   local target="$2"
@@ -172,7 +233,7 @@ install_sudoers_file() {
   chmod 0440 "$tmp"
   visudo -cf "$tmp" >/dev/null || return 1
   _install_dir 0755 "$(dirname "$target")" || return 1
-  _install_file 0440 "$tmp" "$target" || return 1
+  install_file_durable 0440 "$tmp" "$target" || return 1
 }
 
 # Write the immutable root-owned dispatcher for /usr/local/bin/keyhole-elevate.
@@ -674,6 +735,10 @@ resolve_and_verify_active_lib_dir() {
   assert_root_owned_safe "$active_dir/keyhole_core/cli.py" f || return 1
 
   local entry
+  local scan_root="$active_dir/keyhole_core"
+  if [[ -L "$LIB_DST/current" ]]; then
+    scan_root="$active_dir"
+  fi
   while IFS= read -r -d '' entry; do
     if [[ -L $entry ]]; then
       echo "Recovery check failed: unexpected symlink inside $active_dir: $entry" >&2
@@ -686,7 +751,7 @@ resolve_and_verify_active_lib_dir() {
       echo "Recovery check failed: unexpected entry inside $active_dir: $entry" >&2
       return 1
     fi
-  done < <(find "$active_dir/keyhole_core" -mindepth 1 -print0) || return 1
+  done < <(find "$scan_root" -mindepth 1 -print0) || return 1
 
   ACTIVE_LIB_DIR="$active_dir"
   return 0
@@ -749,14 +814,7 @@ _atomic_switch_current() {
   ln -s "$target_rel" "$tmp_link" || return 1
   _chown_symlink_root "$tmp_link" || { rm -f "$tmp_link"; return 1; }
   mv -Tf "$tmp_link" "$LIB_DST/current" || { rm -f "$tmp_link"; return 1; }
-  /usr/bin/python3 -I -B - "$LIB_DST" <<'PY' || return 1
-import os, sys
-dfd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-try:
-    os.fsync(dfd)
-finally:
-    os.close(dfd)
-PY
+  fsync_dir_strict "$LIB_DST" || return 1
   return 0
 }
 
@@ -898,6 +956,15 @@ coordinated_upgrade_stack() {
     return 1
   fi
 
+  # 2b. Make the ENTIRE staged replacement release (verifier, every library file, every subdir,
+  #     $new_rel, $releases_dir, $LIB_DST, and $lib_parent) durably synced to disk BEFORE
+  #     publishing $LIB_DST/current so power loss cannot preserve the pointer while losing files!
+  if ! (fsync_tree_strict "$new_rel" && fsync_dir_strict "$LIB_DST" && fsync_dir_strict "$lib_parent"); then
+    echo "Refusing upgrade: failed to durably flush staged release tree before activation." >&2
+    rm -rf "$stage" "$backup" "$new_rel"
+    return 1
+  fi
+
   # 3. Snapshot prior live state (prior release + backup retained until activation or rollback is verified).
   local had_current=0 prev_current_target="" prev_rel_abs=""
   local had_elevate=0 had_cli=0 had_pub=0 had_sudoers=0 had_strict=0 had_legacy_core=0 had_vault=0
@@ -943,6 +1010,13 @@ coordinated_upgrade_stack() {
       return 1
     fi
     has_union_pub=1
+  fi
+
+  # Durably flush the backup snapshot before modifying any live system path.
+  if ! fsync_tree_strict "$backup"; then
+    echo "Refusing upgrade: failed to durably flush backup snapshot before activation." >&2
+    rm -rf "$stage" "$backup" "$new_rel"
+    return 1
   fi
 
   if [[ $had_elevate -ne 1 || $had_cli -ne 1 ]] ||
@@ -991,7 +1065,7 @@ coordinated_upgrade_stack() {
     if [[ $had_current -eq 1 ]]; then
       _atomic_switch_current "$prev_current_target" || rollback_ok=0
     elif [[ -L "$LIB_DST/current" ]]; then
-      rm -f "$LIB_DST/current" || rollback_ok=0
+      (rm -f "$LIB_DST/current" && fsync_dir_strict "$LIB_DST") || rollback_ok=0
     fi
 
     if [[ $need_dispatcher_install -eq 1 ]]; then
@@ -1050,8 +1124,7 @@ coordinated_upgrade_stack() {
     if [[ $rollback_verified -eq 1 ]]; then
       if [[ $strict_suspended -eq 1 && $had_strict -eq 1 ]]; then
         if visudo -cf "$backup/sudoers-strict" >/dev/null &&
-           _install_file 0440 "$backup/sudoers-strict" "$SUDOERS_STRICT.new" &&
-           mv -f "$SUDOERS_STRICT.new" "$SUDOERS_STRICT"; then
+           install_file_durable 0440 "$backup/sudoers-strict" "$SUDOERS_STRICT"; then
           :
         else
           echo "Rollback restored binaries, but failed to restore Strict Mode; retaining backup at $backup." >&2
@@ -1065,6 +1138,7 @@ coordinated_upgrade_stack() {
       # Never retain Strict Mode when rollback could not verify matching recovery keys!
       if [[ -f $SUDOERS_STRICT ]]; then
         rm -f "$SUDOERS_STRICT" || true
+        fsync_dir_strict "$(dirname "$SUDOERS_STRICT")" || true
         echo "Strict Mode disabled because rollback could not be verified; normal sudo restored." >&2
       elif [[ $strict_suspended -eq 1 ]]; then
         echo "Strict Mode remains temporarily disabled so normal sudo is available." >&2
@@ -1075,12 +1149,13 @@ coordinated_upgrade_stack() {
     return 1
   }
 
-  # 4. If Strict Mode is active during a one-time legacy dispatcher install, suspend Strict Mode
-  #    across the non-atomic legacy switch so an interruption (SIGKILL/power loss) still leaves
-  #    working normal sudo. Once dispatchers are installed, release switches are atomic and key
-  #    rotations use a transitional union authorized.pub so recovery stays working at every step.
+  # 4. If Strict Mode is active during a one-time legacy dispatcher install, durably suspend
+  #    Strict Mode across the non-atomic legacy switch so an interruption (SIGKILL/power loss)
+  #    still leaves working normal sudo. Once dispatchers are installed, release switches are
+  #    a single durable atomic rename() of $LIB_DST/current and key rotations use a durable
+  #    transitional union authorized.pub so recovery stays working at every step.
   if [[ $had_strict -eq 1 && $need_dispatcher_install -eq 1 ]]; then
-    if ! rm -f "$SUDOERS_STRICT"; then
+    if ! (rm -f "$SUDOERS_STRICT" && fsync_dir_strict "$(dirname "$SUDOERS_STRICT")"); then
       echo "Failed to safely suspend Strict Mode before legacy migration; aborting untouched." >&2
       rm -rf "$stage" "$backup" "$new_rel"
       return 1
@@ -1088,27 +1163,27 @@ coordinated_upgrade_stack() {
     strict_suspended=1
   fi
 
-  # 5. Live activation:
-  #    (a) Atomic symlink switch on $LIB_DST/current (+ dispatchers/sudoers if needed)
-  #    (b) Transitional union authorized.pub (accepts BOTH old and new keys)
+  # 5. Live activation (staged release $new_rel is already durably synced on disk):
+  #    (a) Atomic durable symlink switch on $LIB_DST/current (+ durable dispatchers/sudoers if needed)
+  #    (b) Durable transitional union authorized.pub (accepts BOTH old and new keys)
   #    (c) Durable atomic promotion of vault.enc.pending -> vault.enc
-  #    (d) Atomic narrowing of authorized.pub to new keys only
+  #    (d) Verify on-disk vault generation, then durably narrow authorized.pub to new keys only
   local commit_ok=1
   if ! _atomic_switch_current "releases/$new_rel_name"; then
     commit_ok=0
   fi
   if [[ $commit_ok -eq 1 && $need_dispatcher_install -eq 1 ]]; then
-    if ! (_install_file 0755 "$stage/elevate-dispatcher" "$ELEVATE_DST.new" && mv -f "$ELEVATE_DST.new" "$ELEVATE_DST"); then
+    if ! install_file_durable 0755 "$stage/elevate-dispatcher" "$ELEVATE_DST"; then
       commit_ok=0
     fi
     if [[ $commit_ok -eq 1 ]]; then
-      if ! (_install_file 0755 "$stage/cli-dispatcher" "$CLI_DST.new" && mv -f "$CLI_DST.new" "$CLI_DST"); then
+      if ! install_file_durable 0755 "$stage/cli-dispatcher" "$CLI_DST"; then
         commit_ok=0
       fi
     fi
   fi
   if [[ $commit_ok -eq 1 && -n $base_rule ]]; then
-    if ! (_install_dir 0755 "$(dirname "$SUDOERS_BASE")" && _install_file 0440 "$stage/sudoers-base" "$SUDOERS_BASE.new" && mv -f "$SUDOERS_BASE.new" "$SUDOERS_BASE"); then
+    if ! (_install_dir 0755 "$(dirname "$SUDOERS_BASE")" && install_file_durable 0440 "$stage/sudoers-base" "$SUDOERS_BASE"); then
       commit_ok=0
     fi
   fi
@@ -1166,8 +1241,7 @@ coordinated_upgrade_stack() {
   # Re-enable Strict Mode ONLY AFTER live activation & vault-to-key verification passed.
   if [[ $strict_suspended -eq 1 && $had_strict -eq 1 ]]; then
     if ! (visudo -cf "$backup/sudoers-strict" >/dev/null &&
-          _install_file 0440 "$backup/sudoers-strict" "$SUDOERS_STRICT.new" &&
-          mv -f "$SUDOERS_STRICT.new" "$SUDOERS_STRICT"); then
+          install_file_durable 0440 "$backup/sudoers-strict" "$SUDOERS_STRICT"); then
       echo "Upgrade verified, but re-enabling Strict Mode failed; normal sudo remains active and backup retained at $backup." >&2
       rm -rf "$stage"
       return 1
@@ -1317,6 +1391,9 @@ EOF
         echo "Strict Mode ENABLED for $TARGET_USER."
       elif [[ $ACTION == "disable" ]]; then
         rm -f "$SUDOERS_STRICT"
+        if [[ -d "$(dirname "$SUDOERS_STRICT")" ]]; then
+          fsync_dir_strict "$(dirname "$SUDOERS_STRICT")"
+        fi
         echo "Strict Mode DISABLED for $TARGET_USER (normal sudo restored)."
       else
         echo "Specify --enable or --disable" >&2
@@ -1326,7 +1403,12 @@ EOF
 
     uninstall)
       require_root
-      rm -f "$SUDOERS_STRICT" "$SUDOERS_BASE" "$ELEVATE_DST" "$CLI_DST"
+      # Durably restore normal sudo BEFORE removing keyhole-elevate and recovery binaries.
+      rm -f "$SUDOERS_STRICT"
+      if [[ -d "$(dirname "$SUDOERS_STRICT")" ]]; then
+        fsync_dir_strict "$(dirname "$SUDOERS_STRICT")"
+      fi
+      rm -f "$SUDOERS_BASE" "$ELEVATE_DST" "$CLI_DST"
       rm -rf "$LIB_DST" "$ETC_DIR"
       echo "Removed Keyhole privileged components."
       ;;

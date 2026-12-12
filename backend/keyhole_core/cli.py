@@ -318,12 +318,26 @@ def cmd_lock_vault(_args: argparse.Namespace) -> int:
 
     pending_pub = VAULT_PATH.parent / "authorized.pub.pending"
     pending_pub_tmp = pending_pub.with_suffix(".tmp")
-    pending_pub_tmp.write_text(
-        authorized_pub_contents(result.primary_public_b64, result.recovery_public_b64),
-        encoding="utf-8",
-    )
-    os.chmod(pending_pub_tmp, 0o600)
+    encoded_pub = authorized_pub_contents(result.primary_public_b64, result.recovery_public_b64).encode("utf-8")
+    fd = os.open(str(pending_pub_tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        view = memoryview(encoded_pub)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("Short write writing authorized.pub.pending")
+            written += n
+        os.fchmod(fd, 0o600)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
     pending_pub_tmp.replace(pending_pub)
+    dfd = os.open(str(pending_pub.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
 
     print(
         json.dumps(

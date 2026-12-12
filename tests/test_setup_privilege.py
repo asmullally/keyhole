@@ -612,6 +612,72 @@ class TestSetupPrivilegeScript(unittest.TestCase):
             # And because union keys remain installed, verify_recovery_available STILL passes for vault_B!
             self.assertEqual(_run_preflight_in_conditional(paths).returncode, 0)
 
+    def test_staged_release_tree_is_durably_flushed_before_switching_current_pointer(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = _setup_mock_recovery_stack(root)
+            paths["sudoers_strict"].write_text("# strict rule\n", encoding="utf-8")
+            os.chmod(paths["sudoers_strict"], 0o440)
+            prior_rel = (paths["lib_dst"] / "current").resolve()
+
+            pending_new = paths["user_data_dir"] / "vault.enc.pending"
+            pub_new = root / "pub_new.pub"
+            _make_vault_and_pub(pending_new, pub_new)
+
+            # 1. If fsync_tree_strict fails on the staged release, abort BEFORE touching current!
+            fail_fsync_release = (
+                '_real_fsync_tree="$(declare -f fsync_tree_strict)"\n'
+                'eval "${_real_fsync_tree/fsync_tree_strict/_orig_fsync_tree_strict}"\n'
+                'fsync_tree_strict() {\n'
+                '  if [[ "$1" == */releases/rev-* ]]; then\n'
+                '    echo "Simulated staged release fsync EIO" >&2\n'
+                '    return 1\n'
+                '  fi\n'
+                '  _orig_fsync_tree_strict "$@"\n'
+                '}\n'
+            )
+            res_fail = _run_coordinated_upgrade(
+                paths,
+                pub_src=str(pub_new),
+                pending_vault=str(pending_new),
+                extra_bash_before=fail_fsync_release,
+            )
+            self.assertNotEqual(res_fail.returncode, 0)
+            self.assertIn("durably flush staged release", res_fail.stderr.lower())
+            self.assertEqual((paths["lib_dst"] / "current").resolve(), prior_rel)
+            self.assertTrue(paths["sudoers_strict"].is_file())
+            self.assertEqual(_run_preflight_in_conditional(paths).returncode, 0)
+
+            # 2. On a normal upgrade, confirm fsync_tree_strict(new_rel) + fsync_dir_strict($LIB_DST)
+            #    strictly precede _atomic_switch_current!
+            order_log = root / "durability_order.log"
+            trace_hooks = (
+                '_real_fsync_tree="$(declare -f fsync_tree_strict)"\n'
+                'eval "${_real_fsync_tree/fsync_tree_strict/_orig_fsync_tree_strict}"\n'
+                'fsync_tree_strict() {\n'
+                f'  echo "FSYNC_TREE:$1" >> "{order_log}"\n'
+                '  _orig_fsync_tree_strict "$@"\n'
+                '}\n'
+                '_real_switch="$(declare -f _atomic_switch_current)"\n'
+                'eval "${_real_switch/_atomic_switch_current/_orig_atomic_switch_current}"\n'
+                '_atomic_switch_current() {\n'
+                f'  echo "SWITCH_CURRENT:$1" >> "{order_log}"\n'
+                '  _orig_atomic_switch_current "$@"\n'
+                '}\n'
+            )
+            res_ok = _run_coordinated_upgrade(
+                paths,
+                pub_src=str(pub_new),
+                pending_vault=str(pending_new),
+                extra_bash_before=trace_hooks,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr + res_ok.stdout)
+            events = order_log.read_text(encoding="utf-8").splitlines()
+            rel_fsync_idxs = [i for i, e in enumerate(events) if e.startswith("FSYNC_TREE:") and "/releases/rev-" in e]
+            switch_idxs = [i for i, e in enumerate(events) if e.startswith("SWITCH_CURRENT:")]
+            self.assertTrue(rel_fsync_idxs and switch_idxs, events)
+            self.assertLess(rel_fsync_idxs[0], switch_idxs[0], events)
+
 
 if __name__ == "__main__":
     unittest.main()
