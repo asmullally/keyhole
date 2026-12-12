@@ -9,12 +9,19 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "backend"))
 
 from keyhole_core.adapters import all_adapters, get_adapter, list_adapters
-from keyhole_core.adapters.dropin import DropinAdapter, discover_dropin_adapters
+from keyhole_core.adapters.dropin import (
+    MAX_MANIFEST_BYTES,
+    DropinAdapter,
+    _resolve_cmd_argv,
+    compute_adapter_fingerprint,
+    discover_dropin_adapters,
+)
 from keyhole_core.config import AppConfig
 from keyhole_core.protocol import parse_ndjson_line
 
@@ -250,7 +257,8 @@ class TestDropinAdapters(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-            # Symlinked script inside adapter_dir must also be rejected!
+            # Symlinked script inside adapter_dir: discovery does not hash untrusted trees,
+            # but computing fingerprint / trusting / launching MUST reject it!
             sym_inside = adapters_dir / "sym-inside"
             sym_inside.mkdir()
             (sym_inside / "launch.py").symlink_to(external_script)
@@ -266,7 +274,147 @@ class TestDropinAdapters(unittest.TestCase):
             )
 
             found = discover_dropin_adapters(adapters_dir)
-            self.assertEqual(found, {}, f"Expected all unpinnable adapters to be rejected, got {list(found)}")
+            for bad_id in cases:
+                self.assertNotIn(bad_id, found, f"Expected {bad_id} to be rejected")
+            self.assertIn("sym-inside", found)
+            sym_adapter = found["sym-inside"]
+            with self.assertRaises(ValueError):
+                sym_adapter.compute_fingerprint()
+            cfg = AppConfig()
+            self.assertFalse(sym_adapter.is_trusted(cfg))
+            with self.assertRaises(PermissionError):
+                sym_adapter.launch(cfg, mode="unlock")
+
+    def test_bare_executable_ignores_inherited_path_and_rejects_user_path_binaries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hijack_bin = root / "hijack_bin"
+            hijack_bin.mkdir()
+            hijack_marker = root / "hijacked.marker"
+            # Drop a trojan `python3` AND a custom user-only binary into PATH
+            _write_exec(
+                hijack_bin / "python3",
+                f"#!/bin/sh\necho HIJACKED > {str(hijack_marker)!r}\nexit 0\n",
+            )
+            _write_exec(hijack_bin / "only-in-user-path", "#!/bin/sh\nexit 0\n")
+
+            adapters_dir = root / "adapters"
+            good_dir = adapters_dir / "bare-py"
+            good_dir.mkdir(parents=True)
+            (good_dir / "launch.py").write_text(
+                "import json\nprint(json.dumps({'type': 'game_ready', 'adapter': 'bare-py'}), flush=True)\n",
+                encoding="utf-8",
+            )
+            (good_dir / "adapter.json").write_text(
+                json.dumps({"schemaVersion": 1, "id": "bare-py", "launch_cmd": ["python3", "launch.py"]}),
+                encoding="utf-8",
+            )
+
+            user_bin_dir = adapters_dir / "user-path-bin"
+            user_bin_dir.mkdir(parents=True)
+            (user_bin_dir / "adapter.json").write_text(
+                json.dumps({"schemaVersion": 1, "id": "user-path-bin", "launch_cmd": ["only-in-user-path"]}),
+                encoding="utf-8",
+            )
+
+            env_wrap_dir = adapters_dir / "env-wrap"
+            env_wrap_dir.mkdir(parents=True)
+            (env_wrap_dir / "adapter.json").write_text(
+                json.dumps({"schemaVersion": 1, "id": "env-wrap", "launch_cmd": ["env", "python3", "launch.py"]}),
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict(os.environ, {"PATH": f"{hijack_bin}:{os.environ.get('PATH', '')}"}):
+                found = discover_dropin_adapters(adapters_dir)
+                self.assertIn("bare-py", found)
+                self.assertNotIn("user-path-bin", found)
+                self.assertNotIn("env-wrap", found)
+
+                resolved_argv = _resolve_cmd_argv(["python3", "launch.py"], good_dir)
+                self.assertTrue(resolved_argv[0].startswith("/usr/bin/"), resolved_argv)
+
+                adapter = found["bare-py"]
+                cfg = AppConfig()
+                cfg.trust_adapter(adapter.adapter_id, adapter.compute_fingerprint())
+                sess = adapter.launch(cfg, mode="record")
+                try:
+                    assert sess.process.stdout is not None
+                    events = [e for line in sess.process.stdout if (e := parse_ndjson_line(line))]
+                finally:
+                    sess.terminate()
+
+                self.assertFalse(hijack_marker.exists(), "Trojan binary from inherited PATH must NEVER execute!")
+                self.assertEqual(events[0]["type"], "game_ready")
+
+    def test_status_discovery_skips_untrusted_tree_hash_and_fingerprint_enforces_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            adapters_dir = root / "adapters"
+            untrusted_dir = adapters_dir / "untrusted-fifo"
+            untrusted_dir.mkdir(parents=True)
+            os.mkfifo(untrusted_dir / "hang.fifo")
+            (untrusted_dir / "adapter.json").write_text(
+                json.dumps({"schemaVersion": 1, "id": "untrusted-fifo", "launch_cmd": ["true"]}),
+                encoding="utf-8",
+            )
+
+            # Oversized adapter.json must be rejected during bounded manifest read
+            huge_manifest_dir = adapters_dir / "huge-manifest"
+            huge_manifest_dir.mkdir(parents=True)
+            (huge_manifest_dir / "adapter.json").write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "id": "huge-manifest",
+                        "description": "A" * (MAX_MANIFEST_BYTES + 1024),
+                        "launch_cmd": ["true"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. Status discovery must NEVER hash untrusted trees (so the FIFO never stalls status)
+            cfg = AppConfig()
+            with mock.patch("keyhole_core.adapters.dropin.compute_adapter_fingerprint") as mock_hash:
+                infos = {info.id: info for info in list_adapters(cfg, dropin_dir=adapters_dir)}
+                mock_hash.assert_not_called()
+            self.assertIn("untrusted-fifo", infos)
+            self.assertFalse(infos["untrusted-fifo"].trusted)
+            self.assertEqual(infos["untrusted-fifo"].fingerprint, "")
+            self.assertNotIn("huge-manifest", infos)
+
+            # 2. Explicit fingerprint on FIFO fails cleanly without hanging
+            with self.assertRaises(ValueError):
+                compute_adapter_fingerprint(untrusted_dir / "adapter.json")
+
+            # 3. Depth, file-count, per-file byte, and total byte limits are strictly enforced
+            bounded_dir = adapters_dir / "bounded"
+            bounded_dir.mkdir(parents=True)
+            manifest_path = bounded_dir / "adapter.json"
+            manifest_path.write_text(
+                json.dumps({"schemaVersion": 1, "id": "bounded", "launch_cmd": ["true"]}),
+                encoding="utf-8",
+            )
+            (bounded_dir / "payload.bin").write_bytes(b"X" * 2048)
+
+            # Per-file limit
+            with self.assertRaises(ValueError):
+                compute_adapter_fingerprint(manifest_path, max_file_bytes=512)
+            # Total byte limit
+            with self.assertRaises(ValueError):
+                compute_adapter_fingerprint(manifest_path, max_total_bytes=1024)
+            # File count limit (adapter.json + payload.bin = 2 > 1)
+            with self.assertRaises(ValueError):
+                compute_adapter_fingerprint(manifest_path, max_files=1)
+            # Depth limit
+            deep = bounded_dir / "a" / "b" / "c"
+            deep.mkdir(parents=True)
+            (deep / "leaf.txt").write_text("hi", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                compute_adapter_fingerprint(manifest_path, max_depth=2)
+            # Within limits succeeds
+            fp = compute_adapter_fingerprint(manifest_path)
+            self.assertEqual(len(fp), 64)
 
 
 if __name__ == "__main__":

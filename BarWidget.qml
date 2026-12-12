@@ -1678,7 +1678,7 @@ BarWidget {
                 spacing: Style.space(4)
                 Text { textFormat: Text.PlainText; width: parent.width; wrapMode: Text.WrapAnywhere; text: "Path: " + root.trustAdapterDir; color: Commons.Color.menu.text; opacity: 0.8; font.family: Style.font.family; font.pixelSize: Style.font.bodySmall }
                 Text { textFormat: Text.PlainText; width: parent.width; wrapMode: Text.WrapAnywhere; text: root.trustAdapterCommands; color: Commons.Color.menu.text; opacity: 0.8; font.family: Style.font.family; font.pixelSize: Style.font.bodySmall }
-                Text { textFormat: Text.PlainText; width: parent.width; wrapMode: Text.WrapAnywhere; text: "SHA-256: " + root.trustAdapterFingerprint; color: Commons.Color.accent; font.family: Style.font.family; font.pixelSize: Style.font.bodySmall }
+                Text { textFormat: Text.PlainText; width: parent.width; wrapMode: Text.WrapAnywhere; text: "SHA-256: " + (root.trustAdapterFingerprint !== "" ? root.trustAdapterFingerprint : "computed and pinned on approval"); color: Commons.Color.accent; font.family: Style.font.family; font.pixelSize: Style.font.bodySmall }
               }
             }
 

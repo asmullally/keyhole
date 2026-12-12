@@ -598,14 +598,19 @@ def cmd_trust_adapter(args: argparse.Namespace) -> int:
     if not isinstance(adapter, DropinAdapter):
         print(json.dumps({"ok": True, "id": adapter.adapter_id, "message": "Built-in adapter is already trusted"}))
         return 0
-    cfg.trust_adapter(adapter.adapter_id, adapter.fingerprint)
+    try:
+        fp = adapter.compute_fingerprint()
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    cfg.trust_adapter(adapter.adapter_id, fp)
     save_config(cfg)
     print(
         json.dumps(
             {
                 "ok": True,
                 "id": adapter.adapter_id,
-                "fingerprint": adapter.fingerprint,
+                "fingerprint": fp,
                 "message": f"Trusted drop-in adapter '{adapter.display_name}'",
             }
         )

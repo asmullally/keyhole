@@ -140,6 +140,21 @@ class TestFolderVaults(unittest.TestCase):
             self.assertEqual((target_dir / "nested" / "deep.txt").read_text(encoding="utf-8"), "deep file")
             self.assertEqual(list_folder_vaults(folders_dir), [])
 
+    def test_fsync_tree_propagates_directory_enumeration_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tree = root / "backing"
+            unreadable = tree / "sub"
+            unreadable.mkdir(parents=True)
+            (unreadable / "secret.bin").write_bytes(b"ciphertext")
+
+            os.chmod(unreadable, 0o000)
+            try:
+                with self.assertRaises(OSError):
+                    folders_mod._fsync_tree(tree)
+            finally:
+                os.chmod(unreadable, 0o700)
+
     @unittest.skipUnless(is_gocryptfs_available(), "gocryptfs/fusermount3 not installed")
     def test_create_failure_before_commit_preserves_originals(self) -> None:
         seq = [Milestone("spell_cast", "recall")]

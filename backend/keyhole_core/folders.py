@@ -68,14 +68,26 @@ def _fsync_file(file_path: Path) -> None:
         os.close(fd)
 
 
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
 def _fsync_tree(root_dir: Path) -> None:
     """Recursively flush all regular files and directory entries under root_dir.
 
     Walks bottom-up without following symlinks so every file's backing data and
     every subdirectory's entries are durable before parent directories are flushed.
-    Raises OSError if any required flush fails.
+    Propagates directory enumeration, stat, open, and fsync errors so callers never
+    discard source data after an incomplete durability check.
     """
-    for dirpath, _dirnames, filenames in os.walk(str(root_dir), topdown=False, followlinks=False):
+    if root_dir.is_symlink() or not root_dir.is_dir():
+        raise OSError(f"Cannot fsync missing or symlinked directory: {root_dir}")
+    for dirpath, _dirnames, filenames in os.walk(
+        str(root_dir),
+        topdown=False,
+        followlinks=False,
+        onerror=_raise_walk_error,
+    ):
         cur_dir = Path(dirpath)
         for fname in filenames:
             fpath = cur_dir / fname
