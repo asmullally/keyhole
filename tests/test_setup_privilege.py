@@ -678,6 +678,172 @@ class TestSetupPrivilegeScript(unittest.TestCase):
             self.assertTrue(rel_fsync_idxs and switch_idxs, events)
             self.assertLess(rel_fsync_idxs[0], switch_idxs[0], events)
 
+    def test_user_vault_ops_drop_privileges_before_opening_vault_and_use_exclusive_dir_fd(self) -> None:
+        from unittest import mock
+        from keyhole_core import priv_ops
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vault_dir = root / "vault_dir"
+            vault_dir.mkdir(mode=0o700)
+            os.chmod(vault_dir, 0o700)
+            pending = vault_dir / "vault.enc.pending"
+            dst = vault_dir / "vault.enc"
+            pending.write_text('{"version":1,"gen":"new"}\n', encoding="utf-8")
+            dst.write_text('{"version":1,"gen":"old"}\n', encoding="utf-8")
+
+            # 1. Pre-existing predictable temp name / hardlink MUST NOT be opened, truncated, or modified.
+            sentinel = root / "outside_sentinel.txt"
+            sentinel.write_text("DO_NOT_TOUCH", encoding="utf-8")
+            decoy_tmp = vault_dir / f".vault.enc.new.{os.getpid()}"
+            os.link(sentinel, decoy_tmp)
+
+            priv_ops.user_promote_vault(str(pending), str(dst), os.getuid(), os.getgid(), is_root_backup=False)
+            self.assertEqual(dst.read_text(encoding="utf-8"), '{"version":1,"gen":"new"}\n')
+            self.assertEqual(stat.S_IMODE(os.stat(dst).st_mode), 0o600)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "DO_NOT_TOUCH")
+            self.assertEqual(decoy_tmp.read_text(encoding="utf-8"), "DO_NOT_TOUCH")
+
+            # 2. Simulated root execution: verify privileges drop (setgroups -> setresgid -> setresuid)
+            #    strictly BEFORE opening the user's vault directory, and temp creation uses O_EXCL + dir_fd.
+            target_uid, target_gid = 1234, 1234
+            real_open = os.open
+            real_fstat = os.fstat
+            real_lstat = os.lstat
+            real_replace = os.replace
+            events: list[tuple] = []
+            open_calls: list[tuple[str, int, int | None]] = []
+            replace_calls: list[tuple[str, str, int | None, int | None]] = []
+            fchown_calls: list[tuple] = []
+
+            def _fake_stat_uid(st: os.stat_result, uid_val: int) -> os.stat_result:
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, uid_val, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+
+            def _spy_open(path, flags, mode=0o777, *, dir_fd=None):
+                events.append(("open", str(path), flags, dir_fd))
+                open_calls.append((str(path), flags, dir_fd))
+                return real_open(path, flags, mode, dir_fd=dir_fd)
+
+            def _spy_replace(src, dst_name, *, src_dir_fd=None, dst_dir_fd=None):
+                events.append(("replace", str(src), str(dst_name), src_dir_fd, dst_dir_fd))
+                replace_calls.append((str(src), str(dst_name), src_dir_fd, dst_dir_fd))
+                return real_replace(src, dst_name, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+            # Forward promotion (is_root_backup=False): drop MUST precede ALL os.open calls!
+            pending.write_text('{"version":1,"gen":"fwd"}\n', encoding="utf-8")
+            with (
+                mock.patch.object(os, "geteuid", return_value=0),
+                mock.patch.object(os, "setgroups", side_effect=lambda g: events.append(("setgroups", list(g)))),
+                mock.patch.object(os, "setresgid", side_effect=lambda r, e, s: events.append(("setresgid", r, e, s))),
+                mock.patch.object(os, "setresuid", side_effect=lambda r, e, s: events.append(("setresuid", r, e, s))),
+                mock.patch.object(os, "getresuid", return_value=(target_uid, target_uid, target_uid)),
+                mock.patch.object(os, "getresgid", return_value=(target_gid, target_gid, target_gid)),
+                mock.patch.object(os, "fchown", side_effect=lambda *a: fchown_calls.append(a)),
+                mock.patch.object(os, "open", side_effect=_spy_open),
+                mock.patch.object(os, "fstat", side_effect=lambda fd: _fake_stat_uid(real_fstat(fd), target_uid)),
+                mock.patch.object(os, "lstat", side_effect=lambda p, **kw: _fake_stat_uid(real_lstat(p, **kw), target_uid)),
+                mock.patch.object(os, "replace", side_effect=_spy_replace),
+            ):
+                priv_ops.user_promote_vault(str(pending), str(dst), target_uid, target_gid, is_root_backup=False)
+
+            self.assertEqual(events[:3], [
+                ("setgroups", []),
+                ("setresgid", target_gid, target_gid, target_gid),
+                ("setresuid", target_uid, target_uid, target_uid),
+            ])
+            self.assertEqual(fchown_calls, [])
+            # Verify exclusive O_CREAT | O_EXCL | O_NOFOLLOW temp creation inside dir_fd (never O_TRUNC!)
+            tmp_opens = [c for c in open_calls if c[0].startswith(".vault.enc.new.")]
+            self.assertEqual(len(tmp_opens), 1, open_calls)
+            tmp_name, tmp_flags, tmp_dfd = tmp_opens[0]
+            self.assertIsNotNone(tmp_dfd)
+            self.assertTrue(tmp_flags & os.O_CREAT)
+            self.assertTrue(tmp_flags & os.O_EXCL)
+            self.assertFalse(tmp_flags & os.O_TRUNC)
+            self.assertTrue(tmp_flags & getattr(os, "O_NOFOLLOW", 0))
+            self.assertNotEqual(tmp_name, f".vault.enc.new.{os.getpid()}")
+            # Verify atomic os.replace used src_dir_fd == dst_dir_fd == tmp_dfd
+            self.assertEqual(len(replace_calls), 1)
+            self.assertEqual(replace_calls[0][2], tmp_dfd)
+            self.assertEqual(replace_calls[0][3], tmp_dfd)
+
+            # Rollback restore (is_root_backup=True): read root backup FIRST, THEN drop BEFORE opening vault_dir!
+            backup_file = root / "backup_vault.enc"
+            backup_file.write_text('{"version":1,"gen":"restored"}\n', encoding="utf-8")
+            events.clear()
+            dropped = {"v": False}
+
+            def _mark_uid(r, e, s):
+                dropped["v"] = True
+                events.append(("setresuid", r, e, s))
+
+            with (
+                mock.patch.object(os, "geteuid", side_effect=lambda: target_uid if dropped["v"] else 0),
+                mock.patch.object(os, "setgroups", side_effect=lambda g: events.append(("setgroups", list(g)))),
+                mock.patch.object(os, "setresgid", side_effect=lambda r, e, s: events.append(("setresgid", r, e, s))),
+                mock.patch.object(os, "setresuid", side_effect=_mark_uid),
+                mock.patch.object(os, "getresuid", return_value=(target_uid, target_uid, target_uid)),
+                mock.patch.object(os, "getresgid", return_value=(target_gid, target_gid, target_gid)),
+                mock.patch.object(os, "open", side_effect=_spy_open),
+                mock.patch.object(os, "fstat", side_effect=lambda fd: _fake_stat_uid(real_fstat(fd), target_uid if dropped["v"] else 0)),
+                mock.patch.object(os, "lstat", side_effect=lambda p, **kw: _fake_stat_uid(real_lstat(p, **kw), target_uid)),
+                mock.patch.object(os, "replace", side_effect=_spy_replace),
+            ):
+                priv_ops.user_promote_vault(str(backup_file), str(dst), target_uid, target_gid, is_root_backup=True)
+
+            drop_idx = next(i for i, e in enumerate(events) if e[0] == "setresuid")
+            vault_dir_open_idx = next(i for i, e in enumerate(events) if e[0] == "open" and str(vault_dir) in e[1])
+            self.assertLess(drop_idx, vault_dir_open_idx, events)
+            self.assertEqual(dst.read_text(encoding="utf-8"), '{"version":1,"gen":"restored"}\n')
+
+            # Refusing uid=0 when running as root
+            with mock.patch.object(os, "geteuid", return_value=0):
+                with self.assertRaises(PermissionError):
+                    priv_ops.drop_to_user(0, 0)
+
+            # 3. Refuse group/world-writable vault dir, symlinked vault dir, symlinked vault.enc, and outside pending vault
+            os.chmod(vault_dir, 0o777)
+            with self.assertRaises(PermissionError):
+                priv_ops.user_promote_vault(str(pending), str(dst), os.getuid(), os.getgid(), is_root_backup=False)
+            with self.assertRaises(PermissionError):
+                priv_ops.user_read_vault(str(dst), os.getuid(), os.getgid())
+            with self.assertRaises(PermissionError):
+                priv_ops.user_unlink_vault(str(pending), os.getuid(), os.getgid())
+            os.chmod(vault_dir, 0o700)
+
+            sym_dir = root / "sym_vault_dir"
+            sym_dir.symlink_to(vault_dir)
+            with self.assertRaises(OSError):
+                priv_ops.user_promote_vault(str(sym_dir / "vault.enc.pending"), str(sym_dir / "vault.enc"), os.getuid(), os.getgid(), is_root_backup=False)
+
+            outside_pending = root / "outside.pending"
+            outside_pending.write_text('{"version":1}\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                priv_ops.user_promote_vault(str(outside_pending), str(dst), os.getuid(), os.getgid(), is_root_backup=False)
+
+            dst.unlink()
+            dst.symlink_to(sentinel)
+            with self.assertRaises(ValueError):
+                priv_ops.user_promote_vault(str(pending), str(dst), os.getuid(), os.getgid(), is_root_backup=False)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "DO_NOT_TOUCH")
+
+            # 4. Root atomic_install_root also refuses world-writable dir and uses O_EXCL + random name
+            sys_dir = root / "sys_dir"
+            sys_dir.mkdir(mode=0o755)
+            os.chmod(sys_dir, 0o755)
+            sys_src = root / "sys_src"
+            sys_src.write_text("root-payload", encoding="utf-8")
+            sys_dst = sys_dir / "authorized.pub"
+            sys_decoy = sys_dir / f".authorized.pub.new.{os.getpid()}"
+            os.link(sentinel, sys_decoy)
+            priv_ops.atomic_install_root(0o644, sys_src, sys_dst)
+            self.assertEqual(sys_dst.read_text(encoding="utf-8"), "root-payload")
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "DO_NOT_TOUCH")
+
+            os.chmod(sys_dir, 0o777)
+            with self.assertRaises(PermissionError):
+                priv_ops.atomic_install_root(0o644, sys_src, sys_dst)
+
 
 if __name__ == "__main__":
     unittest.main()

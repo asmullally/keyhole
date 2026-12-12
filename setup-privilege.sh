@@ -11,6 +11,7 @@ umask 022
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ELEVATE_SRC="$REPO_DIR/backend/keyhole-elevate"
 CORE_SRC="$REPO_DIR/backend/keyhole_core"
+PRIV_OPS_SRC="$REPO_DIR/backend/keyhole_core/priv_ops.py"
 ELEVATE_DST="/usr/local/bin/keyhole-elevate"
 CLI_DST="/usr/local/bin/keyhole"
 LIB_DST="/usr/local/lib/keyhole"
@@ -107,182 +108,18 @@ _chown_symlink_root() {
 
 # Shared isolated Python helper for durable fsync, key/vault checks, and atomic installs.
 _priv_py() {
-  /usr/bin/python3 -I -B - "$@" <<'PY'
-import base64, json, os, stat, sys
-from pathlib import Path
-
-NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-ODIR = getattr(os, "O_DIRECTORY", 0)
-
-def fsync_dir(p: Path) -> None:
-    fd = os.open(str(p), os.O_RDONLY | ODIR | NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-def fsync_file(p: Path) -> None:
-    fd = os.open(str(p), os.O_RDONLY | NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-def parse_keys(pub_path: Path) -> list[tuple[str, str]]:
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-    out: list[tuple[str, str]] = []
-    for raw in pub_path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        tok = parts[0]
-        Ed25519PublicKey.from_public_bytes(base64.b64decode(tok))
-        tag = parts[1].lower() if len(parts) > 1 else "primary"
-        out.append((tok, tag))
-    return out
-
-def atomic_install(mode: int, src: Path, dst: Path, uid: int, gid: int, max_bytes: int) -> None:
-    sfd = os.open(str(src), os.O_RDONLY | NOFOLLOW)
-    try:
-        st = os.fstat(sfd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Source is not a regular file: {src}")
-        if max_bytes > 0 and st.st_size > max_bytes:
-            raise ValueError(f"Source exceeds size limit: {src}")
-        data = os.read(sfd, st.st_size + 1)
-    finally:
-        os.close(sfd)
-    tmp = dst.with_name(f".{dst.name}.new.{os.getpid()}")
-    tfd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | NOFOLLOW, mode)
-    try:
-        view = memoryview(data)
-        written = 0
-        while written < len(view):
-            n = os.write(tfd, view[written:])
-            if n <= 0:
-                raise OSError(f"Short write installing {dst}")
-            written += n
-        os.fchmod(tfd, mode)
-        if os.geteuid() == 0:
-            os.fchown(tfd, uid, gid)
-        os.fsync(tfd)
-    finally:
-        os.close(tfd)
-    os.replace(str(tmp), str(dst))
-    fsync_dir(dst.parent)
-
-op, args = sys.argv[1], sys.argv[2:]
-if op == "install_durable":
-    atomic_install(int(args[0], 8), Path(args[1]), Path(args[2]), int(args[3]), int(args[4]), int(args[5]))
-elif op == "fsync_dir":
-    fsync_dir(Path(args[0]))
-elif op == "fsync_tree":
-    root = Path(args[0])
-    if root.is_symlink() or not root.is_dir():
-        raise OSError(f"Not a non-symlink directory: {root}")
-    def _raise(exc: OSError) -> None:
-        raise exc
-    for dirpath, _d, filenames in os.walk(str(root), topdown=False, followlinks=False, onerror=_raise):
-        cur = Path(dirpath)
-        for fn in filenames:
-            fp = cur / fn
-            st = os.lstat(fp)
-            if stat.S_ISLNK(st.st_mode):
-                raise OSError(f"Unexpected symlink in durable tree: {fp}")
-            if stat.S_ISREG(st.st_mode):
-                fsync_file(fp)
-        fsync_dir(cur)
-    fsync_dir(root.parent)
-elif op == "validate_pub":
-    keys = parse_keys(Path(args[0]))
-    if not (any(t != "recovery" for _, t in keys) and any(t == "recovery" for _, t in keys)):
-        sys.stderr.write("Recovery check failed: authorized.pub must include both primary and recovery Ed25519 keys\n")
-        sys.exit(1)
-elif op == "validate_vault_match":
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-    pub_path, vault_path = Path(args[0]), Path(args[1])
-    vault = json.loads(vault_path.read_text(encoding="utf-8"))
-    if not isinstance(vault, dict) or vault.get("version") != 1:
-        sys.stderr.write(f"Recovery check failed: invalid or unsupported vault format at {vault_path}\n")
-        sys.exit(1)
-    wp = str(vault.get("primary_public_b64", "")).strip()
-    wr = str(vault.get("recovery_public_b64", "")).strip()
-    if not wp or not wr:
-        sys.stderr.write(f"Recovery check failed: vault {vault_path} is missing primary or recovery public keys\n")
-        sys.exit(1)
-    Ed25519PublicKey.from_public_bytes(base64.b64decode(wp))
-    Ed25519PublicKey.from_public_bytes(base64.b64decode(wr))
-    keys = parse_keys(pub_path)
-    fp = any(k == wp and t != "recovery" for k, t in keys)
-    fr = any(k == wr and t == "recovery" for k, t in keys)
-    if not (fp and fr):
-        sys.stderr.write(
-            f"Recovery check failed: installed keys in {pub_path} do not match current recovery vault {vault_path} "
-            f"(primary_match={fp}, recovery_match={fr})\n"
-        )
-        sys.exit(1)
-elif op == "build_union":
-    seen = set()
-    lines = ["# Keyhole transitional union authorized Ed25519 public keys (root-owned)"]
-    for p in (Path(args[0]), Path(args[1])):
-        if p.is_file() and not p.is_symlink():
-            for k, t in parse_keys(p):
-                if (k, t) not in seen:
-                    seen.add((k, t))
-                    lines.append(f"{k} {t}")
-    Path(args[2]).write_text("\n".join(lines) + "\n", encoding="utf-8")
-elif op == "verify_handshake":
-    import subprocess, tempfile
-    elevate_bin, lib_dir = args[0], args[1]
-    sys.path.insert(0, lib_dir)
-    from keyhole_core.crypto import generate_ed25519_keypair
-    from keyhole_core.elevate_client import ELEVATE_PROTOCOL_VERSION, OneShotSignerServer
-    from keyhole_core.vault import authorized_pub_contents
-    vp = subprocess.run(["/usr/bin/python3", "-IB", elevate_bin, "--protocol-version"], capture_output=True, text=True, timeout=5.0, check=False)
-    if vp.returncode != 0 or vp.stdout.strip() != str(ELEVATE_PROTOCOL_VERSION):
-        sys.stderr.write(f"Compatibility check failed: verifier protocol version mismatch (got rc={vp.returncode} out={vp.stdout.strip()!r}, expected {ELEVATE_PROTOCOL_VERSION})\n")
-        sys.exit(1)
-    kp, rec = generate_ed25519_keypair(), generate_ed25519_keypair()
-    with tempfile.TemporaryDirectory(prefix="keyhole-selftest-") as td:
-        root = Path(td)
-        os.chmod(root, 0o700)
-        pub_file = root / "authorized.pub"
-        pub_file.write_text(authorized_pub_contents(kp.public_b64(), rec.public_b64()), encoding="utf-8")
-        os.chmod(pub_file, 0o600)
-        sock_dir = root / "socks"
-        sock_dir.mkdir(mode=0o700)
-        signer = OneShotSignerServer(rec.private_bytes, sock_dir=sock_dir, timeout=5.0, expected_peer_uid=os.geteuid())
-        sock_path = signer.start()
-        env = os.environ.copy()
-        env.pop("SUDO_UID", None)
-        env.pop("SUDO_USER", None)
-        proc = subprocess.Popen(
-            ["/usr/bin/python3", "-IB", elevate_bin, "--self-test", "--auth-sock", str(sock_path), "--session-id", signer.session_id.hex(), "--self-test-pub", str(pub_file), "--self-test-sock-dir", str(sock_dir)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
-        )
-        if not signer.bind_ancestor_pid(proc.pid):
-            proc.terminate(); proc.wait(timeout=2.0)
-            sys.stderr.write(f"Compatibility check failed: {signer.error}\n")
-            sys.exit(1)
-        out, err = proc.communicate(timeout=8.0)
-        ok = signer.wait(timeout=3.0)
-        if proc.returncode != 0 or "SELF_TEST_OK" not in out or not ok:
-            sys.stderr.write(f"Compatibility check failed: handshake self-test failed (rc={proc.returncode}, verified={ok}, err={err.strip() or signer.error})\n")
-            sys.exit(1)
-else:
-    raise ValueError(f"Unknown op: {op}")
-PY
+  [[ -f $PRIV_OPS_SRC && ! -L $PRIV_OPS_SRC ]] || { echo "Missing privileged helper: $PRIV_OPS_SRC" >&2; return 1; }
+  /usr/bin/python3 -I -B "$PRIV_OPS_SRC" "$@"
 }
 
-# Atomically install a regular file with full file + parent-directory fsync durability barrier.
+# Atomically install a root-owned regular file with full file + dir fsync durability barrier.
 install_file_durable() {
   local mode="$1" src="$2" dst="$3"
   [[ -f $src && ! -L $src ]] || { echo "Durable install failed: missing regular source $src" >&2; return 1; }
   local dst_dir; dst_dir="$(dirname "$dst")"
   [[ -d $dst_dir && ! -L $dst_dir ]] || { echo "Durable install failed: missing directory $dst_dir" >&2; return 1; }
   [[ ! -L $dst ]] || { echo "Durable install failed: refusing symlink destination $dst" >&2; return 1; }
-  _priv_py install_durable "$mode" "$src" "$dst" 0 0 0 || return 1
+  _priv_py install_durable "$mode" "$src" "$dst" || return 1
 }
 
 # Flush a directory's entries to stable storage; propagates any OSError.
@@ -471,11 +308,31 @@ resolve_user_vault_path() {
   printf '%s/.local/share/keyhole/vault.enc' "$user_home"
 }
 
+_resolve_vault_owner_ids() {
+  local target_user="${1:-}"
+  if [[ $(id -u) -eq 0 ]]; then
+    [[ -n $target_user ]] || { echo "User vault operation requires a non-root --user" >&2; return 1; }
+    validate_username "$target_user" || return 1
+    local uid gid
+    uid=$(id -u "$target_user") || return 1
+    gid=$(id -g "$target_user") || return 1
+    [[ $uid -gt 0 ]] || { echo "Refusing user vault operation for root user '$target_user'" >&2; return 1; }
+    printf '%s %s\n' "$uid" "$gid"
+  else
+    printf '%s %s\n' "$(id -u)" "$(id -g)"
+  fi
+}
+
 validate_vault_matches_authorized_pub() {
-  local pub_path="$1" vault_path="$2"
+  local pub_path="$1" vault_path="$2" target_user="${3:-}"
   [[ -f $pub_path && ! -L $pub_path ]] || { echo "Recovery check failed: missing regular key file $pub_path" >&2; return 1; }
-  [[ -f $vault_path && ! -L $vault_path ]] || { echo "Recovery check failed: missing regular recovery vault $vault_path" >&2; return 1; }
-  _priv_py validate_vault_match "$pub_path" "$vault_path" || return 1
+  if [[ $(id -u) -ne 0 || -n $target_user ]]; then
+    local owner_uid owner_gid
+    read -r owner_uid owner_gid < <(_resolve_vault_owner_ids "$target_user") || return 1
+    _priv_py validate_vault_match "$pub_path" "$vault_path" "$owner_uid" "$owner_gid" || return 1
+  else
+    _priv_py validate_vault_match "$pub_path" "$vault_path" || return 1
+  fi
 }
 
 build_union_authorized_pub() {
@@ -485,27 +342,31 @@ build_union_authorized_pub() {
 }
 
 promote_user_vault_atomically() {
-  local src_vault="$1" dst_vault="$2" target_user="${3:-}"
-  [[ -f $src_vault && ! -L $src_vault ]] || { echo "Vault promotion failed: missing regular source vault $src_vault" >&2; return 1; }
-  local dst_dir; dst_dir="$(dirname "$dst_vault")"
-  [[ -d $dst_dir && ! -L $dst_dir ]] || { echo "Vault promotion failed: missing non-symlink vault directory $dst_dir" >&2; return 1; }
-  [[ ! -L $dst_vault ]] || { echo "Vault promotion failed: refusing symlink destination $dst_vault" >&2; return 1; }
-
+  local src_vault="$1" dst_vault="$2" target_user="${3:-}" is_root_backup="${4:-0}"
   local owner_uid owner_gid
-  if [[ $(id -u) -eq 0 && -n $target_user ]]; then
-    owner_uid=$(id -u "$target_user") || return 1
-    owner_gid=$(id -g "$target_user") || return 1
-    local dir_uid; dir_uid=$(stat -c '%u' "$dst_dir") || return 1
-    [[ $dir_uid -eq $owner_uid ]] || { echo "Vault promotion failed: $dst_dir is not owned by $target_user" >&2; return 1; }
-    if [[ -f $dst_vault ]]; then
-      local cur_uid; cur_uid=$(stat -c '%u' "$dst_vault") || return 1
-      [[ $cur_uid -eq $owner_uid ]] || { echo "Vault promotion failed: $dst_vault is not owned by $target_user" >&2; return 1; }
-    fi
-  else
-    owner_uid=$(stat -c '%u' "$dst_dir") || return 1
-    owner_gid=$(stat -c '%g' "$dst_dir") || return 1
-  fi
-  _priv_py install_durable 0600 "$src_vault" "$dst_vault" "$owner_uid" "$owner_gid" 1048576 || return 1
+  read -r owner_uid owner_gid < <(_resolve_vault_owner_ids "$target_user") || return 1
+  _priv_py user_promote_vault "$src_vault" "$dst_vault" "$owner_uid" "$owner_gid" "$is_root_backup" || return 1
+}
+
+backup_user_vault_safely() {
+  local vault_dst="$1" backup_dst="$2" target_user="${3:-}"
+  local owner_uid owner_gid
+  read -r owner_uid owner_gid < <(_resolve_vault_owner_ids "$target_user") || return 1
+  (umask 077 && _priv_py user_read_vault "$vault_dst" "$owner_uid" "$owner_gid" > "$backup_dst") || return 1
+}
+
+user_vault_matches_backup() {
+  local backup_file="$1" vault_dst="$2" target_user="${3:-}"
+  local owner_uid owner_gid
+  read -r owner_uid owner_gid < <(_resolve_vault_owner_ids "$target_user") || return 1
+  _priv_py user_read_vault "$vault_dst" "$owner_uid" "$owner_gid" 2>/dev/null | cmp -s "$backup_file" -
+}
+
+remove_user_vault_file_safely() {
+  local file_path="$1" target_user="${2:-}"
+  local owner_uid owner_gid
+  read -r owner_uid owner_gid < <(_resolve_vault_owner_ids "$target_user") || return 1
+  _priv_py user_unlink_vault "$file_path" "$owner_uid" "$owner_gid" || return 1
 }
 
 verify_stack_handshake() {
@@ -591,7 +452,7 @@ verify_recovery_available() {
   }
   if [[ -n $vault_file ]]; then
     if [[ -f $vault_file || $require_vault_match -eq 1 || -f $SUDOERS_STRICT ]]; then
-      validate_vault_matches_authorized_pub "$AUTH_PUB_DST" "$vault_file" || return 1
+      validate_vault_matches_authorized_pub "$AUTH_PUB_DST" "$vault_file" "$target_user" || return 1
     fi
   elif [[ $require_vault_match -eq 1 || -f $SUDOERS_STRICT ]]; then
     echo "Recovery check failed: cannot verify vault-to-key match without target user or --vault" >&2
@@ -621,8 +482,8 @@ verify_recovery_available() {
 
 _atomic_switch_current() {
   local target_rel="$1"
-  local tmp_link="$LIB_DST/.current.next.$$"
-  rm -f "$tmp_link" || return 1
+  local tmp_link
+  tmp_link="$(mktemp -u "$LIB_DST/.current.next.XXXXXX")" || return 1
   ln -s "$target_rel" "$tmp_link" || return 1
   _chown_symlink_root "$tmp_link" || { rm -f "$tmp_link"; return 1; }
   mv -Tf "$tmp_link" "$LIB_DST/current" || { rm -f "$tmp_link"; return 1; }
@@ -688,11 +549,11 @@ coordinated_upgrade_stack() {
       return 1
     }
     validate_authorized_pub_file "$pub_src" || return 1
-    validate_vault_matches_authorized_pub "$pub_src" "$pending_vault" || return 1
+    validate_vault_matches_authorized_pub "$pub_src" "$pending_vault" "$target_user" || return 1
   elif [[ -n $pub_src ]]; then
     validate_authorized_pub_file "$pub_src" || return 1
     if [[ -n $vault_dst && ( -f $vault_dst || $require_vault_match -eq 1 ) ]]; then
-      validate_vault_matches_authorized_pub "$pub_src" "$vault_dst" || return 1
+      validate_vault_matches_authorized_pub "$pub_src" "$vault_dst" "$target_user" || return 1
     elif [[ $require_vault_match -eq 1 ]]; then
       echo "Refusing key update under Strict Mode without verifiable recovery vault (--user or --vault)." >&2
       return 1
@@ -700,7 +561,7 @@ coordinated_upgrade_stack() {
   elif [[ -f $AUTH_PUB_DST ]]; then
     validate_authorized_pub_file "$AUTH_PUB_DST" || return 1
     if [[ -n $vault_dst && ( -f $vault_dst || $require_vault_match -eq 1 ) ]]; then
-      validate_vault_matches_authorized_pub "$AUTH_PUB_DST" "$vault_dst" || return 1
+      validate_vault_matches_authorized_pub "$AUTH_PUB_DST" "$vault_dst" "$target_user" || return 1
     elif [[ $require_vault_match -eq 1 ]]; then
       echo "Refusing upgrade under Strict Mode without verifiable recovery vault (--user or --vault)." >&2
       return 1
@@ -737,6 +598,17 @@ coordinated_upgrade_stack() {
   chmod 0755 "$new_rel"
 
   (_write_elevate_dispatcher "$stage/elevate-dispatcher" && _write_cli_dispatcher "$stage/cli-dispatcher") || _abort_staged
+  local staged_pub=""
+  if [[ -n $pub_src ]]; then
+    staged_pub="$stage/authorized.pub.new"
+    install_file_durable 0644 "$pub_src" "$staged_pub" || _abort_staged
+    validate_authorized_pub_file "$staged_pub" || _abort_staged
+    if [[ -n $pending_vault ]]; then
+      validate_vault_matches_authorized_pub "$staged_pub" "$pending_vault" "$target_user" || _abort_staged
+    elif [[ -n $vault_dst && ( -f $vault_dst || $require_vault_match -eq 1 ) ]]; then
+      validate_vault_matches_authorized_pub "$staged_pub" "$vault_dst" "$target_user" || _abort_staged
+    fi
+  fi
   if [[ -n $base_rule ]]; then
     printf '%s\n' "$base_rule" > "$stage/sudoers-base"
     chmod 0440 "$stage/sudoers-base"
@@ -763,10 +635,13 @@ coordinated_upgrade_stack() {
   if [[ -f $AUTH_PUB_DST && ! -L $AUTH_PUB_DST ]]; then cp -p "$AUTH_PUB_DST" "$backup/authorized.pub" || _abort_staged; had_pub=1; fi
   if [[ -f $SUDOERS_BASE && ! -L $SUDOERS_BASE ]]; then cp -p "$SUDOERS_BASE" "$backup/sudoers-base" || _abort_staged; had_sudoers=1; fi
   if [[ -f $SUDOERS_STRICT && ! -L $SUDOERS_STRICT ]]; then cp -p "$SUDOERS_STRICT" "$backup/sudoers-strict" || _abort_staged; had_strict=1; fi
-  if [[ -n $pending_vault && -n $vault_dst && -f $vault_dst && ! -L $vault_dst ]]; then cp -p "$vault_dst" "$backup/vault.enc" || _abort_staged; had_vault=1; fi
+  if [[ -n $pending_vault && -n $vault_dst ]]; then
+    [[ ! -L $vault_dst ]] || { echo "Refusing symlink vault destination: $vault_dst" >&2; _abort_staged; }
+    if [[ -f $vault_dst ]]; then backup_user_vault_safely "$vault_dst" "$backup/vault.enc" "$target_user" || _abort_staged; had_vault=1; fi
+  fi
 
-  if [[ -n $pub_src && $had_pub -eq 1 ]]; then
-    build_union_authorized_pub "$backup/authorized.pub" "$pub_src" "$stage/authorized.pub.union" || _abort_staged
+  if [[ -n $staged_pub && $had_pub -eq 1 ]]; then
+    build_union_authorized_pub "$backup/authorized.pub" "$staged_pub" "$stage/authorized.pub.union" || _abort_staged
     has_union_pub=1
   fi
   fsync_tree_strict "$backup" || { echo "Refusing upgrade: failed to durably flush backup snapshot before activation." >&2; _abort_staged; }
@@ -795,19 +670,16 @@ coordinated_upgrade_stack() {
         install_file_durable 0644 "$stage/authorized.pub.union" "$AUTH_PUB_DST" || rollback_ok=0
       fi
       if [[ $had_vault -eq 1 ]]; then
-        if ! cmp -s "$backup/vault.enc" "$vault_dst" 2>/dev/null; then
-          promote_user_vault_atomically "$backup/vault.enc" "$vault_dst" "$target_user" || rollback_ok=0
+        if ! user_vault_matches_backup "$backup/vault.enc" "$vault_dst" "$target_user"; then
+          promote_user_vault_atomically "$backup/vault.enc" "$vault_dst" "$target_user" 1 || rollback_ok=0
         fi
-        if [[ $rollback_ok -ne 1 ]] || ! cmp -s "$backup/vault.enc" "$vault_dst" 2>/dev/null ||
-           ([[ $had_pub -eq 1 ]] && ! validate_vault_matches_authorized_pub "$backup/authorized.pub" "$vault_dst" 2>/dev/null); then
+        if [[ $rollback_ok -ne 1 ]] || ! user_vault_matches_backup "$backup/vault.enc" "$vault_dst" "$target_user" ||
+           ([[ $had_pub -eq 1 ]] && ! validate_vault_matches_authorized_pub "$backup/authorized.pub" "$vault_dst" "$target_user" 2>/dev/null); then
           vault_matches_prior=0
           rollback_ok=0
         fi
       else
-        if [[ -e $vault_dst ]]; then
-          rm -f "$vault_dst" || rollback_ok=0
-        fi
-        if [[ -e $vault_dst ]]; then
+        if ! remove_user_vault_file_safely "$vault_dst" "$target_user"; then
           vault_matches_prior=0
           rollback_ok=0
         fi
@@ -866,7 +738,7 @@ coordinated_upgrade_stack() {
         if assert_root_owned_safe "$ELEVATE_DST" f &&
            assert_root_owned_safe "$CLI_DST" f &&
            ([[ $had_pub -eq 0 ]] || validate_authorized_pub_file "$AUTH_PUB_DST") &&
-           ([[ $had_pub -eq 0 || -z $vault_dst || ! -f $vault_dst ]] || validate_vault_matches_authorized_pub "$AUTH_PUB_DST" "$vault_dst") &&
+           ([[ $had_pub -eq 0 || -z $vault_dst || ! -f $vault_dst ]] || validate_vault_matches_authorized_pub "$AUTH_PUB_DST" "$vault_dst" "$target_user") &&
            ([[ $had_sudoers -eq 0 ]] || visudo -cf "$SUDOERS_BASE" >/dev/null); then
           rollback_verified=1
         fi
@@ -939,7 +811,7 @@ coordinated_upgrade_stack() {
       commit_ok=0
     fi
   fi
-  if [[ $commit_ok -eq 1 && -n $pub_src ]]; then
+  if [[ $commit_ok -eq 1 && -n $staged_pub ]]; then
     if [[ -n $pending_vault ]]; then
       # Phase 5b: DURABLY install transitional union keys (old U new, file + dir fsync barrier)
       # BEFORE attempting to promote vault.enc.pending -> vault.enc.
@@ -948,7 +820,7 @@ coordinated_upgrade_stack() {
           commit_ok=0
         fi
       else
-        if ! install_file_durable 0644 "$pub_src" "$AUTH_PUB_DST"; then
+        if ! install_file_durable 0644 "$staged_pub" "$AUTH_PUB_DST"; then
           commit_ok=0
         fi
       fi
@@ -963,16 +835,16 @@ coordinated_upgrade_stack() {
           commit_ok=0
         fi
       fi
-      # Verify the actual on-disk vault generation matches $pub_src BEFORE removing old keys!
+      # Verify the actual on-disk vault generation matches $staged_pub BEFORE removing old keys!
       if [[ $commit_ok -eq 1 ]]; then
-        if ! validate_vault_matches_authorized_pub "$pub_src" "$vault_dst"; then
+        if ! validate_vault_matches_authorized_pub "$staged_pub" "$vault_dst" "$target_user"; then
           commit_ok=0
         fi
       fi
     fi
     # Phase 5d: durably install final authorized.pub (new keys matching verified on-disk vault.enc).
     if [[ $commit_ok -eq 1 ]]; then
-      if ! install_file_durable 0644 "$pub_src" "$AUTH_PUB_DST"; then
+      if ! install_file_durable 0644 "$staged_pub" "$AUTH_PUB_DST"; then
         commit_ok=0
       fi
     fi
@@ -1001,8 +873,8 @@ coordinated_upgrade_stack() {
   fi
 
   # 7. Only AFTER verified activation (and Strict Mode restoration), prune superseded files & backup.
-  if [[ $vault_promoted -eq 1 && -f $pending_vault && ! -L $pending_vault ]]; then
-    rm -f "$pending_vault"
+  if [[ $vault_promoted -eq 1 && -n $pending_vault ]]; then
+    remove_user_vault_file_safely "$pending_vault" "$target_user" || true
   fi
   if [[ $had_current -eq 1 && -n $prev_rel_abs && "$prev_rel_abs" != "$new_rel" && "$(dirname "$prev_rel_abs")" == "$(readlink -f "$releases_dir")" ]]; then
     rm -rf "$prev_rel_abs"
