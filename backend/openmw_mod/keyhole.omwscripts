@@ -1,0 +1,2 @@
+PLAYER: scripts/keyhole/player.lua
+GLOBAL: scripts/keyhole/global.lua

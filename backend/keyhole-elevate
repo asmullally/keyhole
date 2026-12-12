@@ -1,0 +1,188 @@
+#!/usr/bin/python3 -I
+"""Minimal root-owned Ed25519 challenge-response shell elevator for Keyhole.
+
+Installed to /usr/local/bin/keyhole-elevate (root:root, mode 0755) and allowed via
+a narrow /etc/sudoers.d/50-keyhole rule.
+
+Security properties:
+- Runs under `python3 -I` (isolated mode: ignores PYTHONPATH and user site-packages).
+- When running as root (euid == 0), authorized keys path, socket directory, and
+  target login shell are strictly hardcoded and cannot be overridden via CLI flags.
+- Verifies socket ownership and peer UID via SO_PEERCRED against SUDO_UID.
+- Generates a fresh 32-byte CSPRNG challenge nonce on every invocation.
+- Sends a 1-byte ACK (0x01) or NACK (0x00) back to the signer after verification.
+- Grants a root login shell ONLY upon valid Ed25519 signature over the nonce.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import os
+import secrets
+import socket
+import stat
+import struct
+import sys
+from pathlib import Path
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+PROD_AUTHORIZED_PUB = Path("/etc/keyhole/authorized.pub")
+CHALLENGE_PREFIX = b"keyhole-elevate-v1:"
+SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
+ACK_OK = b"\x01"
+ACK_FAIL = b"\x00"
+
+
+def _fail(message: str, code: int = 1) -> None:
+    sys.stderr.write(f"[keyhole-elevate] {message}\n")
+    sys.exit(code)
+
+
+def _load_authorized_keys(pub_path: Path, *, require_root_owner: bool) -> list[Ed25519PublicKey]:
+    try:
+        st = os.lstat(pub_path)
+    except OSError as exc:
+        _fail(f"Cannot stat {pub_path}: {exc}")
+
+    if not stat.S_ISREG(st.st_mode):
+        _fail(f"{pub_path} is not a regular file")
+    if require_root_owner:
+        if st.st_uid != 0:
+            _fail(f"{pub_path} must be owned by root")
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            _fail(f"{pub_path} must not be group- or world-writable")
+
+    keys: list[Ed25519PublicKey] = []
+    for raw_line in pub_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        token = line.split()[0]
+        try:
+            keys.append(Ed25519PublicKey.from_public_bytes(base64.b64decode(token)))
+        except ValueError:
+            continue
+    if not keys:
+        _fail(f"No valid Ed25519 public keys found in {pub_path}")
+    return keys
+
+
+def _validate_socket_path(sock_arg: str, expected_uid: int, allowed_dir: Path) -> Path:
+    resolved_dir = allowed_dir.resolve()
+    raw_path = Path(sock_arg)
+    if raw_path.is_symlink():
+        _fail("Refusing symlink auth socket")
+    resolved_sock = raw_path.resolve()
+    if resolved_sock.parent != resolved_dir:
+        _fail(f"Auth socket must reside directly in {resolved_dir}")
+    try:
+        st = os.lstat(resolved_sock)
+    except OSError as exc:
+        _fail(f"Cannot stat auth socket: {exc}")
+    if not stat.S_ISSOCK(st.st_mode):
+        _fail("Auth path is not a Unix domain socket")
+    if st.st_uid != expected_uid:
+        _fail("Auth socket owner does not match caller UID")
+    return resolved_sock
+
+
+def _verify_any(keys: list[Ed25519PublicKey], nonce: bytes, signature: bytes) -> bool:
+    msg = CHALLENGE_PREFIX + nonce
+    for key in keys:
+        try:
+            key.verify(signature, msg)
+            return True
+        except InvalidSignature:
+            continue
+    return False
+
+
+def _perform_verified_handshake(
+    sock_path: Path,
+    expected_uid: int,
+    keys: list[Ed25519PublicKey],
+) -> bool:
+    nonce = secrets.token_bytes(32)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+        cli.settimeout(5.0)
+        try:
+            cli.connect(str(sock_path))
+        except OSError as exc:
+            _fail(f"Failed to connect to auth socket: {exc}")
+
+        creds = cli.getsockopt(socket.SOL_SOCKET, SO_PEERCRED, struct.calcsize("3i"))
+        _pid, peer_uid, _gid = struct.unpack("3i", creds)
+        if peer_uid != expected_uid:
+            _fail(f"Peer UID mismatch (got {peer_uid}, expected {expected_uid})")
+
+        cli.sendall(nonce)
+        sig = b""
+        while len(sig) < 64:
+            chunk = cli.recv(64 - len(sig))
+            if not chunk:
+                _fail("Peer closed socket before returning 64-byte signature")
+            sig += chunk
+
+        verified = _verify_any(keys, nonce, sig)
+        try:
+            cli.sendall(ACK_OK if verified else ACK_FAIL)
+        except OSError:
+            pass
+        return verified
+
+
+def main(argv: list[str]) -> int:
+    is_root = os.geteuid() == 0
+
+    parser = argparse.ArgumentParser(prog="keyhole-elevate")
+    parser.add_argument("--auth-sock", required=True, help="One-shot Unix socket path")
+    if not is_root:
+        parser.add_argument("--test-authorized-pub", required=True)
+        parser.add_argument("--test-sock-dir", required=True)
+        parser.add_argument("--test-exec", default="")
+    args = parser.parse_args(argv)
+
+    if is_root:
+        sudo_uid_raw = os.environ.get("SUDO_UID")
+        if not sudo_uid_raw or not sudo_uid_raw.isdigit():
+            _fail("Must be invoked via sudo so SUDO_UID is set")
+        expected_uid = int(sudo_uid_raw)
+        if expected_uid == 0:
+            _fail("Refusing invocation with SUDO_UID=0")
+        pub_path = PROD_AUTHORIZED_PUB
+        allowed_dir = Path(f"/run/user/{expected_uid}/keyhole")
+        require_root_owner = True
+    else:
+        expected_uid = os.getuid()
+        pub_path = Path(args.test_authorized_pub)
+        allowed_dir = Path(args.test_sock_dir)
+        require_root_owner = False
+
+    keys = _load_authorized_keys(pub_path, require_root_owner=require_root_owner)
+    sock_path = _validate_socket_path(args.auth_sock, expected_uid, allowed_dir)
+
+    if not _perform_verified_handshake(sock_path, expected_uid, keys):
+        _fail("Ed25519 signature verification failed", code=13)
+
+    if not is_root:
+        if args.test_exec:
+            os.execv(args.test_exec, [args.test_exec])
+        sys.stdout.write("VERIFIED_OK\n")
+        return 0
+
+    sys.stdout.write("\033[1;32m[Keyhole]\033[0m Verified. Starting superuser shell.\n")
+    sys.stdout.flush()
+
+    os.environ["HOME"] = "/root"
+    os.environ["USER"] = "root"
+    os.environ["LOGNAME"] = "root"
+    shell = "/bin/bash" if Path("/bin/bash").is_file() else "/bin/sh"
+    os.execv(shell, [f"-{Path(shell).name}", "-l"])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

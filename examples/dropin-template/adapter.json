@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "example-game",
+  "name": "Example Drop-In Game",
+  "description": "Template showing how to add any game engine under ~/.config/keyhole/adapters/",
+  "requires_save": false,
+  "window_class": "example-game",
+  "check_binary": "python3",
+  "save_dirs": [],
+  "save_extensions": [],
+  "launch_cmd": [
+    "./launch.py",
+    "--mode",
+    "{mode}",
+    "--save",
+    "{save_path}",
+    "--width",
+    "{width}",
+    "--height",
+    "{height}"
+  ]
+}

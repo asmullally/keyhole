@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "asmullally.keyhole",
+  "name": "Keyhole",
+  "version": "1.0.0",
+  "author": "asmullally",
+  "description": "Use a timed in-game sequence as a cryptographic memory palace to unlock encrypted folders and a superuser shell",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Keyhole",
+    "description": "Unlock encrypted folders or a superuser shell via timed in-game keyhole sequences",
+    "category": "Security",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
