@@ -10,8 +10,8 @@ import "Model.js" as Model
 BarWidget {
   id: root
   moduleName: "asmullally.keyhole"
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
+  implicitWidth: root.vertical ? root.barSize : button.implicitWidth
+  implicitHeight: root.vertical ? button.implicitHeight : root.barSize
 
   // Resolve backend scripts relative to this plugin directory so `omarchy plugin add` works zero-config.
   readonly property string pluginDir: Model.fileUrlToPath(Qt.resolvedUrl("."))
@@ -379,12 +379,12 @@ BarWidget {
       root.sessionPhase = "idle"
       root.passwordSubmitting = false
       root.cooldownRemaining = 0
-      var okMsg = Model.neutralizeMarkup(evt.message || strings.t("notify.unlockedBody"), 140)
+      const okMsg = Model.neutralizeMarkup(evt.message || strings.t("notify.unlockedBody"), 140)
       sendNotification(strings.t("notify.unlockedTitle"), okMsg)
       refreshStatus()
     } else if (t === "failed") {
-      var reason = Model.neutralizeMarkup(evt.reason || "Challenge failed", 120)
-      var cd = Number(evt.cooldown_seconds || 0)
+      const reason = Model.neutralizeMarkup(evt.reason || "Challenge failed", 120)
+      const cd = Number(evt.cooldown_seconds || 0)
       root.cooldownRemaining = cd
       if (cd > 0) cooldownTimer.start()
       if (root.sessionPhase === "password") {
@@ -404,7 +404,7 @@ BarWidget {
     } else if (t === "aborted" || t === "session_ended") {
       root.sessionPhase = "idle"
     } else if (t === "error") {
-      var errMsg = Model.neutralizeMarkup(evt.message || "Unexpected error", 140)
+      const errMsg = Model.neutralizeMarkup(evt.message || "Unexpected error", 140)
       root.sessionPhase = "idle"
       sendNotification(strings.t("notify.failedTitle"), errMsg)
     }
@@ -475,9 +475,9 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var res = Model.parseJsonSafe(String(text || ""))
+        const res = Model.parseJsonSafe(String(text || ""))
         if (res && res.ok) {
-          var msg = res.message ? String(res.message) : "Folders sealed."
+          const msg = res.message ? String(res.message) : "Folders sealed."
           sendNotification(strings.t("title"), msg)
         } else if (res && res.error) {
           sendNotification(strings.t("title"), String(res.error))
@@ -544,7 +544,7 @@ BarWidget {
         root.hasPendingKeys = false
         root.keysAuthorized = true
         if (afterStrictValue !== "") {
-          var v = afterStrictValue
+          const v = afterStrictValue
           afterStrictValue = ""
           root.updateSetting(["--strict-sudo", v])
           sendNotification(strings.t("title"), v === "true" ? strings.t("status.strict") : strings.t("status.standard"))
@@ -554,7 +554,7 @@ BarWidget {
         }
       } else {
         afterStrictValue = ""
-        var errText = Model.neutralizeMarkup(String(privErr.text || "").trim() || ("Authorization failed (exit " + exitCode + ")"), 140)
+        const errText = Model.neutralizeMarkup(String(privErr.text || "").trim() || ("Authorization failed (exit " + exitCode + ")"), 140)
         sendNotification(strings.t("title"), errText)
         root.refreshStatus()
       }
@@ -601,13 +601,16 @@ BarWidget {
 
   Component.onCompleted: refreshStatus()
 
-  // ---- Bar Button ----
+  // ---- Bar Button (supports both horizontal and vertical Omarchy bars) ----
   WidgetButton {
     id: button
-    anchors.fill: parent
     bar: root.bar
+    width: root.vertical ? root.barSize : implicitWidth
+    height: root.vertical ? implicitHeight : root.barSize
+    x: root.vertical ? 0 : (root.fixedEdge === "end" ? root.width - width : (root.fixedEdge === "start" ? 0 : Math.round((root.width - width) / 2)))
+    y: root.vertical ? (root.fixedEdge === "end" ? root.height - height : (root.fixedEdge === "start" ? 0 : Math.round((root.height - height) / 2))) : 0
     active: root.isActiveChallenge || root.sessionPhase === "recording"
-    text: Model.barLabel(root.sessionPhase, root.remainingSeconds, root.recordedStepsCount, root.strictMode)
+    text: Model.barLabel(root.sessionPhase, root.remainingSeconds, root.recordedStepsCount, root.strictMode, root.vertical)
     tooltipText: {
       if (root.sessionPhase === "playing")
         return Model.neutralizeMarkup(strings.t("tooltip.playing").arg(Commons.I18n.formatNumber(root.remainingSeconds)))

@@ -123,17 +123,18 @@ function toggleMilestoneSelection(milestones, index) {
   return next;
 }
 
-function barLabel(phase, remainingSeconds, recordedSteps, strictMode) {
+function barLabel(phase, remainingSeconds, recordedSteps, strictMode, vertical) {
   // Material Design Nerd Font glyphs:
   // md-key_variant = U+F030B, md-lock = U+F033E, md-timer = U+F051B, md-record_rec = U+F044A
+  var sep = vertical ? "\n" : " ";
   if (phase === "playing") {
-    return "\u{F051B} " + String(Math.max(0, remainingSeconds)) + "s";
+    return "\u{F051B}" + sep + String(Math.max(0, remainingSeconds)) + "s";
   }
   if (phase === "password") {
-    return "\u{F030B} " + String(Math.max(0, remainingSeconds)) + "s";
+    return "\u{F030B}" + sep + String(Math.max(0, remainingSeconds)) + "s";
   }
   if (phase === "recording") {
-    return "\u{F044A} " + String(Math.max(0, recordedSteps));
+    return "\u{F044A}" + sep + String(Math.max(0, recordedSteps));
   }
   if (phase === "loading") {
     return "\u{F051B}";

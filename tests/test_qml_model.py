@@ -44,12 +44,15 @@ class TestPluginModelJs(unittest.TestCase):
         self.assertTrue(_run_node(f"hasAnyUnlockedFolder({json.dumps(folders)})"))
 
     def test_bar_label_states(self) -> None:
-        self.assertIn("27s", _run_node("barLabel('playing', 27, 0, false)"))
-        self.assertIn("12s", _run_node("barLabel('password', 12, 0, false)"))
-        self.assertIn("4", _run_node("barLabel('recording', 0, 4, false)"))
+        self.assertIn("27s", _run_node("barLabel('playing', 27, 0, false, false)"))
+        self.assertIn("\n27s", _run_node("barLabel('playing', 27, 0, false, true)"))
+        self.assertIn("12s", _run_node("barLabel('password', 12, 0, false, false)"))
+        self.assertIn("\n12s", _run_node("barLabel('password', 12, 0, false, true)"))
+        self.assertIn("4", _run_node("barLabel('recording', 0, 4, false, false)"))
+        self.assertIn("\n4", _run_node("barLabel('recording', 0, 4, false, true)"))
         self.assertNotEqual(
-            _run_node("barLabel('idle', 0, 0, false)"),
-            _run_node("barLabel('idle', 0, 0, true)"),
+            _run_node("barLabel('idle', 0, 0, false, false)"),
+            _run_node("barLabel('idle', 0, 0, true, false)"),
         )
 
 
