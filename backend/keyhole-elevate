@@ -31,6 +31,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 PROD_AUTHORIZED_PUB = Path("/etc/keyhole/authorized.pub")
+PROTOCOL_VERSION = 2
 CHALLENGE_PREFIX = b"keyhole-elevate-v2:"
 SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
 ACK_OK = b"\x01"
@@ -162,13 +163,32 @@ def main(argv: list[str]) -> int:
     is_root = os.geteuid() == 0
 
     parser = argparse.ArgumentParser(prog="keyhole-elevate")
-    parser.add_argument("--auth-sock", required=True, help="One-shot Unix socket path")
-    parser.add_argument("--session-id", required=True, help="64-hex-char per-invocation session binding ID")
+    parser.add_argument(
+        "--protocol-version",
+        action="store_true",
+        help="Print handshake protocol version and exit",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Verify handshake compatibility against ephemeral keys/socket without executing a shell",
+    )
+    parser.add_argument("--auth-sock", default="", help="One-shot Unix socket path")
+    parser.add_argument("--session-id", default="", help="64-hex-char per-invocation session binding ID")
+    parser.add_argument("--self-test-pub", default="")
+    parser.add_argument("--self-test-sock-dir", default="")
     if not is_root:
-        parser.add_argument("--test-authorized-pub", required=True)
-        parser.add_argument("--test-sock-dir", required=True)
+        parser.add_argument("--test-authorized-pub", default="")
+        parser.add_argument("--test-sock-dir", default="")
         parser.add_argument("--test-exec", default="")
     args = parser.parse_args(argv)
+
+    if args.protocol_version:
+        sys.stdout.write(f"{PROTOCOL_VERSION}\n")
+        return 0
+
+    if not args.auth_sock or not args.session_id:
+        _fail("--auth-sock and --session-id are required")
 
     try:
         session_id = bytes.fromhex(args.session_id)
@@ -176,6 +196,22 @@ def main(argv: list[str]) -> int:
         _fail("Invalid --session-id hex encoding")
     if len(session_id) != 32:
         _fail("--session-id must decode to exactly 32 bytes")
+
+    if args.self_test:
+        # Self-test NEVER executes a shell and is refused when invoked via sudo.
+        if os.environ.get("SUDO_UID"):
+            _fail("--self-test is not permitted via sudo")
+        if not args.self_test_pub or not args.self_test_sock_dir:
+            _fail("--self-test requires --self-test-pub and --self-test-sock-dir")
+        expected_uid = os.geteuid()
+        pub_path = Path(args.self_test_pub)
+        allowed_dir = Path(args.self_test_sock_dir)
+        keys = _load_authorized_keys(pub_path, require_root_owner=False)
+        sock_path = _validate_socket_path(args.auth_sock, expected_uid, allowed_dir)
+        if not _perform_verified_handshake(sock_path, session_id, expected_uid, keys):
+            _fail("Ed25519 signature verification failed", code=13)
+        sys.stdout.write("SELF_TEST_OK\n")
+        return 0
 
     if is_root:
         sudo_uid_raw = os.environ.get("SUDO_UID")
@@ -188,6 +224,8 @@ def main(argv: list[str]) -> int:
         allowed_dir = Path(f"/run/user/{expected_uid}/keyhole")
         require_root_owner = True
     else:
+        if not args.test_authorized_pub or not args.test_sock_dir:
+            _fail("--test-authorized-pub and --test-sock-dir are required in non-root test mode")
         expected_uid = os.getuid()
         pub_path = Path(args.test_authorized_pub)
         allowed_dir = Path(args.test_sock_dir)

@@ -31,6 +31,7 @@ BarWidget {
   // Synced backend status
   property bool vaultConfigured: false
   property bool privilegeInstalled: false
+  property bool privilegeCompatible: true
   property bool keysAuthorized: false
   property bool gocryptfsAvailable: false
   property bool strictMode: false
@@ -117,6 +118,7 @@ BarWidget {
     var v = data.vault || {}
     root.vaultConfigured = !!v.configured
     root.privilegeInstalled = !!data.privilege_installed
+    root.privilegeCompatible = !!data.privilege_compatible
     root.keysAuthorized = !!data.keys_authorized
     root.gocryptfsAvailable = !!data.gocryptfs_available
     root.hasPendingKeys = root.vaultConfigured && !root.keysAuthorized
@@ -378,10 +380,15 @@ BarWidget {
       root.recoveryKeyText = ""
       root.sessionPhase = "idle"
     }
-    var subArgs = root.privilegeInstalled
-      ? ["update-keys", "--pub", root.pendingPubPath]
-      : ["install", "--user", root.currentUser, "--pub", root.pendingPubPath]
-    runPrivilegeAction(subArgs, "Keyhole needs to authorize your new root public keys")
+    var subArgs
+    if (root.privilegeInstalled && !root.hasPendingKeys && root.keysAuthorized && !root.privilegeCompatible) {
+      subArgs = ["update-keys"]
+    } else if (root.privilegeInstalled) {
+      subArgs = ["update-keys", "--pub", root.pendingPubPath]
+    } else {
+      subArgs = ["install", "--user", root.currentUser, "--pub", root.pendingPubPath]
+    }
+    runPrivilegeAction(subArgs, "Keyhole needs to install or upgrade the root verifier and recovery keys")
   }
 
   function requestToggleStrictMode() {
@@ -863,9 +870,9 @@ BarWidget {
         }
       }
 
-      // Authorize root keys button (shown if helper not installed or vault keys out of sync)
+      // Authorize / upgrade root helper & keys button (shown if helper missing, outdated, or keys out of sync)
       Rectangle {
-        visible: root.vaultConfigured && (!root.privilegeInstalled || !root.keysAuthorized || root.hasPendingKeys)
+        visible: root.vaultConfigured && (!root.privilegeInstalled || !root.privilegeCompatible || !root.keysAuthorized || root.hasPendingKeys)
         width: parent.width
         height: Style.space(30)
         radius: Style.cornerRadius

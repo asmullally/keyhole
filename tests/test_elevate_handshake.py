@@ -361,6 +361,30 @@ class TestElevateHandshake(unittest.TestCase):
                 )
                 self.assertEqual(rc_tty, 0)
 
+    def test_self_test_is_refused_under_sudo_uid(self) -> None:
+        env = os.environ.copy()
+        env["SUDO_UID"] = "1000"
+        proc = subprocess.run(
+            [
+                str(ELEVATE_BIN),
+                "--self-test",
+                "--auth-sock",
+                "/tmp/does-not-matter.sock",
+                "--session-id",
+                "00" * 32,
+                "--self-test-pub",
+                "/tmp/does-not-matter.pub",
+                "--self-test-sock-dir",
+                "/tmp",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("not permitted via sudo", proc.stderr.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

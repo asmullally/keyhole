@@ -19,6 +19,7 @@ from .crypto import build_elevate_transcript, sign_elevate_transcript
 
 ELEVATE_BINARY = "/usr/local/bin/keyhole-elevate"
 AUTHORIZED_PUB_PATH = Path("/etc/keyhole/authorized.pub")
+ELEVATE_PROTOCOL_VERSION = 2
 
 SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
 ACK_OK = b"\x01"
@@ -29,6 +30,29 @@ MAX_ANCESTRY_HOPS = 16
 
 def is_privilege_helper_installed() -> bool:
     return Path(ELEVATE_BINARY).is_file() and AUTHORIZED_PUB_PATH.is_file()
+
+
+def get_installed_elevate_protocol_version(elevate_binary: str = ELEVATE_BINARY) -> int | None:
+    """Return the integer handshake protocol version of elevate_binary, or None if legacy/broken."""
+    if not Path(elevate_binary).is_file():
+        return None
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/python3", "-I", elevate_binary, "--protocol-version"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        return int(proc.stdout.strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def is_privilege_helper_compatible(elevate_binary: str = ELEVATE_BINARY) -> bool:
+    return get_installed_elevate_protocol_version(elevate_binary) == ELEVATE_PROTOCOL_VERSION
 
 
 def are_vault_keys_authorized(primary_public_b64: str) -> bool:
@@ -358,6 +382,11 @@ def launch_superuser_terminal(
         return (
             False,
             f"Privilege helper not installed at {elevate_binary}. Authorize root keys first.",
+        )
+    if not is_privilege_helper_compatible(elevate_binary):
+        return (
+            False,
+            f"Installed {elevate_binary} is outdated (protocol mismatch). Re-authorize root keys to upgrade verifier and recovery CLI together.",
         )
 
     signer = OneShotSignerServer(

@@ -36,6 +36,7 @@ from .config import (
 from .crypto import parse_recovery_key
 from .elevate_client import (
     are_vault_keys_authorized,
+    is_privilege_helper_compatible,
     is_privilege_helper_installed,
     launch_superuser_terminal,
     run_tty_recovery,
@@ -104,9 +105,11 @@ def cmd_status(_args: argparse.Namespace) -> int:
         if v.get("configured")
         else False
     )
-    # Clean up stale authorized.pub.pending once root keys match vault.enc.
+    priv_installed = is_privilege_helper_installed()
+    priv_compatible = is_privilege_helper_compatible() if priv_installed else False
+    # Clean up stale authorized.pub.pending once root keys match vault.enc and helper is compatible.
     pending_pub = VAULT_PATH.parent / "authorized.pub.pending"
-    if keys_auth and pending_pub.is_file():
+    if keys_auth and priv_compatible and pending_pub.is_file():
         try:
             pending_pub.unlink()
         except OSError:
@@ -120,7 +123,8 @@ def cmd_status(_args: argparse.Namespace) -> int:
     payload = {
         "config": cfg.to_dict(),
         "vault": v,
-        "privilege_installed": is_privilege_helper_installed(),
+        "privilege_installed": priv_installed,
+        "privilege_compatible": priv_compatible,
         "keys_authorized": keys_auth,
         "gocryptfs_available": is_gocryptfs_available(),
         "folders": list_folder_vaults(),
