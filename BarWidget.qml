@@ -19,6 +19,7 @@ BarWidget {
   readonly property string cliBin: pluginDir + "/backend/keyhole"
   readonly property string setupScript: pluginDir + "/setup-privilege.sh"
   readonly property string pendingPubPath: homeDir + "/.local/share/keyhole/authorized.pub.pending"
+  readonly property string pendingVaultPath: homeDir + "/.local/share/keyhole/vault.enc.pending"
   readonly property string currentUser: Quickshell.env("USER") || Quickshell.env("LOGNAME") || ""
 
   // Session state (avoid QML Item property collisions like `state`, `visible`, `enabled`)
@@ -44,6 +45,7 @@ BarWidget {
   property var adaptersList: []
   property var foldersList: []
   property bool hasPendingKeys: false
+  property bool hasPendingRotation: false
 
   // Popup & overlay state
   property bool popupOpen: false
@@ -121,7 +123,8 @@ BarWidget {
     root.privilegeCompatible = !!data.privilege_compatible
     root.keysAuthorized = !!data.keys_authorized
     root.gocryptfsAvailable = !!data.gocryptfs_available
-    root.hasPendingKeys = root.vaultConfigured && !root.keysAuthorized
+    root.hasPendingRotation = !!data.has_pending_rotation
+    root.hasPendingKeys = root.hasPendingRotation || (root.vaultConfigured && !root.keysAuthorized)
     root.cooldownRemaining = Number(data.cooldown_remaining || 0)
     root.timeLimitSeconds = Number(cfg.time_limit_seconds || 30)
     root.passwordWindowSeconds = Number(cfg.password_window_seconds || 15)
@@ -381,10 +384,12 @@ BarWidget {
       root.sessionPhase = "idle"
     }
     var subArgs
-    if (root.privilegeInstalled && !root.hasPendingKeys && root.keysAuthorized && !root.privilegeCompatible) {
-      subArgs = ["update-keys"]
+    if (root.privilegeInstalled && root.hasPendingRotation) {
+      subArgs = ["update-keys", "--user", root.currentUser, "--pub", root.pendingPubPath, "--pending-vault", root.pendingVaultPath]
+    } else if (root.privilegeInstalled && !root.hasPendingKeys && root.keysAuthorized && !root.privilegeCompatible) {
+      subArgs = ["update-keys", "--user", root.currentUser]
     } else if (root.privilegeInstalled) {
-      subArgs = ["update-keys", "--pub", root.pendingPubPath]
+      subArgs = ["update-keys", "--user", root.currentUser, "--pub", root.pendingPubPath]
     } else {
       subArgs = ["install", "--user", root.currentUser, "--pub", root.pendingPubPath]
     }
@@ -639,8 +644,11 @@ BarWidget {
           root.recoveryFolderSlug = String(res.slug || "")
           root.recoveryCopied = false
           if (root.recoveryTargetKind === "root") {
+            root.hasPendingRotation = !!res.staged_rotation
             root.hasPendingKeys = true
-            root.keysAuthorized = false
+            if (!res.staged_rotation) {
+              root.keysAuthorized = false
+            }
             root.vaultConfigured = true
           }
           root.sessionPhase = "recovery"

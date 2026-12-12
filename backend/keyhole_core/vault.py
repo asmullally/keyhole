@@ -52,9 +52,26 @@ def save_vault(vault: dict[str, Any], path: Path = VAULT_PATH) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(vault, indent=2) + "\n", encoding="utf-8")
+    encoded = (json.dumps(vault, indent=2) + "\n").encode("utf-8")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        view = memoryview(encoded)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(f"Short write while writing {tmp}")
+            written += n
+        os.fsync(fd)
+    finally:
+        os.close(fd)
     os.chmod(tmp, 0o600)
     tmp.replace(path)
+    dfd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
 
 
 def create_vault(

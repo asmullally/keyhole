@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +17,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "backend"))
+
+from keyhole_core.protocol import Milestone
+from keyhole_core.vault import authorized_pub_contents, create_vault
+
 SETUP_SCRIPT = REPO_ROOT / "setup-privilege.sh"
 ELEVATE_SRC = REPO_ROOT / "backend" / "keyhole-elevate"
 CORE_SRC = REPO_ROOT / "backend" / "keyhole_core"
@@ -32,6 +39,22 @@ def _make_authorized_pub(path: Path, *, include_recovery: bool = True) -> str:
     return content
 
 
+def _make_vault_and_pub(vault_path: Path, pub_path: Path) -> tuple[str, str, str]:
+    res = create_vault(
+        milestones=[Milestone("spell_cast", "recall")],
+        passphrase="test-passphrase",
+        adapter="openmw",
+        vault_path=vault_path,
+        iterations=1,
+        memory_kb=8192,
+        lanes=1,
+    )
+    pub_content = authorized_pub_contents(res.primary_public_b64, res.recovery_public_b64)
+    pub_path.write_text(pub_content, encoding="utf-8")
+    os.chmod(pub_path, 0o644)
+    return pub_content, res.primary_public_b64, res.recovery_public_b64
+
+
 def _copy_core_tree(dst_core: Path) -> None:
     for src in CORE_SRC.rglob("*.py"):
         if "__pycache__" in src.parts:
@@ -45,12 +68,13 @@ def _copy_core_tree(dst_core: Path) -> None:
 
 
 def _setup_mock_recovery_stack(root: Path) -> dict[str, Path]:
-    """Create a real v2 recovery stack owned by current uid for Bash preflight & upgrade tests."""
+    """Create a real v2 recovery stack + matching vault.enc owned by current uid."""
     bin_dir = root / "bin"
     lib_dir = root / "lib" / "keyhole"
     etc_dir = root / "etc" / "keyhole"
     sudo_dir = root / "sudoers.d"
-    for d in (bin_dir, lib_dir, etc_dir, sudo_dir):
+    user_data_dir = root / "user_data" / "keyhole"
+    for d in (bin_dir, lib_dir, etc_dir, sudo_dir, user_data_dir):
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o755)
 
@@ -59,6 +83,7 @@ def _setup_mock_recovery_stack(root: Path) -> dict[str, Path]:
     auth_pub = etc_dir / "authorized.pub"
     sudoers_base = sudo_dir / "50-keyhole"
     sudoers_strict = sudo_dir / "99-keyhole-strict"
+    vault_file = user_data_dir / "vault.enc"
     stub_visudo = bin_dir / "visudo"
     stub_visudo.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
     os.chmod(stub_visudo, 0o755)
@@ -72,11 +97,13 @@ def _setup_mock_recovery_stack(root: Path) -> dict[str, Path]:
         "auth_pub": auth_pub,
         "sudoers_base": sudoers_base,
         "sudoers_strict": sudoers_strict,
+        "user_data_dir": user_data_dir,
+        "vault_file": vault_file,
         "stub_visudo": stub_visudo,
     }
 
     init_pub = root / "init.pub"
-    _make_authorized_pub(init_pub, include_recovery=True)
+    _make_vault_and_pub(vault_file, init_pub)
     proc = _run_coordinated_upgrade(
         paths,
         pub_src=str(init_pub),
@@ -86,7 +113,11 @@ def _setup_mock_recovery_stack(root: Path) -> dict[str, Path]:
     return paths
 
 
-def _run_preflight_in_conditional(paths: dict[str, Path]) -> subprocess.CompletedProcess[str]:
+def _run_preflight_in_conditional(
+    paths: dict[str, Path],
+    *,
+    require_vault_match: int = 1,
+) -> subprocess.CompletedProcess[str]:
     """Run verify_recovery_available inside `if ! ...` (which disables Bash set -e)."""
     script = (
         f'source "{SETUP_SCRIPT}"\n'
@@ -97,7 +128,8 @@ def _run_preflight_in_conditional(paths: dict[str, Path]) -> subprocess.Complete
         f'AUTH_PUB_DST="{paths["auth_pub"]}"\n'
         f'SUDOERS_BASE="{paths["sudoers_base"]}"\n'
         f'SUDOERS_STRICT="{paths["sudoers_strict"]}"\n'
-        'if ! verify_recovery_available; then\n'
+        f'VAULT_PATH_OVERRIDE="{paths["vault_file"]}"\n'
+        f'if ! verify_recovery_available "" {require_vault_match}; then\n'
         '  echo "PREFLIGHT_BLOCKED"\n'
         '  exit 42\n'
         'fi\n'
@@ -114,6 +146,7 @@ def _run_coordinated_upgrade(
     *,
     pub_src: str = "",
     base_rule: str = "",
+    pending_vault: str = "",
     elevate_src: Path = ELEVATE_SRC,
     core_src: Path = CORE_SRC,
     extra_bash_before: str = "",
@@ -129,8 +162,9 @@ def _run_coordinated_upgrade(
         f'AUTH_PUB_DST="{paths["auth_pub"]}"\n'
         f'SUDOERS_BASE="{paths["sudoers_base"]}"\n'
         f'SUDOERS_STRICT="{paths["sudoers_strict"]}"\n'
+        f'VAULT_PATH_OVERRIDE="{paths["vault_file"]}"\n'
         f"{extra_bash_before}\n"
-        f'coordinated_upgrade_stack "{pub_src}" "{base_rule}"\n'
+        f'coordinated_upgrade_stack "{pub_src}" "{base_rule}" "{pending_vault}" ""\n'
     )
     env = os.environ.copy()
     env["KEYHOLE_EXPECTED_OWNER_UID"] = str(os.getuid())
@@ -177,12 +211,21 @@ class TestSetupPrivilegeScript(unittest.TestCase):
             self.assertIn("PREFLIGHT_BLOCKED", bad_mode.stdout)
             os.chmod(paths["auth_pub"], 0o644)
 
-            # 3. Missing recovery key in authorized.pub MUST fail closed!
+            # 3. Missing recovery key OR mismatched keys (different from vault.enc) MUST fail closed!
+            orig_pub = paths["auth_pub"].read_text(encoding="utf-8")
             _make_authorized_pub(paths["auth_pub"], include_recovery=False)
             bad_key = _run_preflight_in_conditional(paths)
             self.assertEqual(bad_key.returncode, 42, bad_key.stdout + bad_key.stderr)
             self.assertIn("PREFLIGHT_BLOCKED", bad_key.stdout)
+
+            # Syntactically valid primary+recovery keys that DO NOT match vault.enc MUST fail closed!
             _make_authorized_pub(paths["auth_pub"], include_recovery=True)
+            mismatched_key = _run_preflight_in_conditional(paths)
+            self.assertEqual(mismatched_key.returncode, 42, mismatched_key.stdout + mismatched_key.stderr)
+            self.assertIn("PREFLIGHT_BLOCKED", mismatched_key.stdout)
+            self.assertIn("do not match current recovery vault", mismatched_key.stderr.lower())
+            paths["auth_pub"].write_text(orig_pub, encoding="utf-8")
+            os.chmod(paths["auth_pub"], 0o644)
 
             # 4. World-writable file nested inside active release MUST fail closed!
             nested = active_rel / "keyhole_core" / "crypto.py"
@@ -228,26 +271,29 @@ class TestSetupPrivilegeScript(unittest.TestCase):
             root = Path(td)
             paths = _setup_mock_recovery_stack(root)
 
-            # 1. Steady-state upgrade switches ONLY the atomic `current` symlink — dispatchers untouched!
+            # 1. Steady-state staged key rotation switches ONLY the atomic `current` symlink +
+            #    rotates vault.enc via transitional union authorized.pub — dispatchers untouched!
             orig_elevate_ino = os.stat(paths["elevate_dst"]).st_ino
             orig_cli_ino = os.stat(paths["cli_dst"]).st_ino
             orig_rel = (paths["lib_dst"] / "current").resolve()
 
+            pending_v2 = paths["user_data_dir"] / "vault.enc.pending"
             pub_v2 = root / "pub_v2.pub"
-            pub_v2_content = _make_authorized_pub(pub_v2, include_recovery=True)
-            up = _run_coordinated_upgrade(paths, pub_src=str(pub_v2))
+            pub_v2_content, _, _ = _make_vault_and_pub(pending_v2, pub_v2)
+            up = _run_coordinated_upgrade(paths, pub_src=str(pub_v2), pending_vault=str(pending_v2))
             self.assertEqual(up.returncode, 0, up.stderr + up.stdout)
             self.assertEqual(os.stat(paths["elevate_dst"]).st_ino, orig_elevate_ino)
             self.assertEqual(os.stat(paths["cli_dst"]).st_ino, orig_cli_ino)
             new_rel = (paths["lib_dst"] / "current").resolve()
             self.assertNotEqual(new_rel, orig_rel)
-            # Old superseded release was pruned ONLY after activation verified
+            # Old superseded release and consumed pending vault were pruned ONLY after activation verified
             self.assertFalse(orig_rel.exists())
+            self.assertFalse(pending_v2.exists())
             self.assertEqual(paths["auth_pub"].read_text(encoding="utf-8"), pub_v2_content)
             self.assertEqual(_run_preflight_in_conditional(paths).returncode, 0)
 
             # 2. Legacy v1 installation with Strict Mode enabled migrates cleanly to dispatchers + releases
-            #    and restores Strict Mode ONLY after live verification passes!
+            #    and restores Strict Mode ONLY after live verification & vault-to-key match pass!
             (paths["lib_dst"] / "current").unlink()
             shutil.rmtree(paths["lib_dst"] / "releases")
             legacy_core = paths["lib_dst"] / "keyhole_core"
@@ -262,12 +308,14 @@ class TestSetupPrivilegeScript(unittest.TestCase):
             paths["sudoers_strict"].write_text(strict_content, encoding="utf-8")
             os.chmod(paths["sudoers_strict"], 0o440)
 
+            pending_v3 = paths["user_data_dir"] / "vault.enc.pending"
             pub_v3 = root / "pub_v3.pub"
-            pub_v3_content = _make_authorized_pub(pub_v3, include_recovery=True)
-            mig = _run_coordinated_upgrade(paths, pub_src=str(pub_v3))
+            pub_v3_content, _, _ = _make_vault_and_pub(pending_v3, pub_v3)
+            mig = _run_coordinated_upgrade(paths, pub_src=str(pub_v3), pending_vault=str(pending_v3))
             self.assertEqual(mig.returncode, 0, mig.stderr + mig.stdout)
             self.assertTrue((paths["lib_dst"] / "current").is_symlink())
             self.assertFalse(legacy_core.exists())
+            self.assertFalse(pending_v3.exists())
             self.assertEqual(paths["auth_pub"].read_text(encoding="utf-8"), pub_v3_content)
             self.assertTrue(paths["sudoers_strict"].is_file())
             self.assertEqual(paths["sudoers_strict"].read_text(encoding="utf-8"), strict_content)
@@ -281,21 +329,28 @@ class TestSetupPrivilegeScript(unittest.TestCase):
 
             prior_rel = (paths["lib_dst"] / "current").resolve()
             prior_pub = paths["auth_pub"].read_text(encoding="utf-8")
+            prior_vault = paths["vault_file"].read_text(encoding="utf-8")
+            pending_next = paths["user_data_dir"] / "vault.enc.pending"
             pub_next = root / "pub_next.pub"
-            _make_authorized_pub(pub_next, include_recovery=True)
+            _make_vault_and_pub(pending_next, pub_next)
 
-            # 1. Pre-commit incompatible verifier aborts BEFORE touching live pointer or keys!
+            # 1. Pre-commit incompatible verifier aborts BEFORE touching live pointer, vault, or keys!
             bad_src = root / "bad_elevate"
             bad_src.write_text("#!/usr/bin/python3 -I\nimport sys\nsys.exit(2)\n", encoding="utf-8")
             os.chmod(bad_src, 0o755)
-            fail_pre = _run_coordinated_upgrade(paths, pub_src=str(pub_next), elevate_src=bad_src)
+            fail_pre = _run_coordinated_upgrade(
+                paths,
+                pub_src=str(pub_next),
+                pending_vault=str(pending_next),
+                elevate_src=bad_src,
+            )
             self.assertNotEqual(fail_pre.returncode, 0)
             self.assertEqual((paths["lib_dst"] / "current").resolve(), prior_rel)
             self.assertEqual(paths["auth_pub"].read_text(encoding="utf-8"), prior_pub)
+            self.assertEqual(paths["vault_file"].read_text(encoding="utf-8"), prior_vault)
 
-            # 2. Post-activation failure where rollback SUCCEEDS & verifies:
-            #    simulate _verify_live_post_activation failing on the new activation (call 1)
-            #    and passing on the restored prior stack (call 2).
+            # 2. Post-activation failure during rotation where rollback SUCCEEDS & verifies:
+            #    restores BOTH prior vault.enc AND prior authorized.pub AND prior release!
             fail_once_hook = (
                 '_real_verify_live="$(declare -f _verify_live_post_activation)"\n'
                 'eval "${_real_verify_live/_verify_live_post_activation/_orig_verify_live_post_activation}"\n'
@@ -306,39 +361,167 @@ class TestSetupPrivilegeScript(unittest.TestCase):
                 '    echo "Simulated post-activation check failure" >&2\n'
                 '    return 1\n'
                 '  fi\n'
-                '  _orig_verify_live_post_activation\n'
+                '  _orig_verify_live_post_activation "$@"\n'
                 '}\n'
             )
             res_verified_rb = _run_coordinated_upgrade(
                 paths,
                 pub_src=str(pub_next),
+                pending_vault=str(pending_next),
                 extra_bash_before=fail_once_hook,
             )
             self.assertNotEqual(res_verified_rb.returncode, 0)
             self.assertIn("rollback verified", res_verified_rb.stderr.lower())
             self.assertEqual((paths["lib_dst"] / "current").resolve(), prior_rel)
             self.assertEqual(paths["auth_pub"].read_text(encoding="utf-8"), prior_pub)
+            self.assertEqual(paths["vault_file"].read_text(encoding="utf-8"), prior_vault)
             # Verified rollback cleaned up temporary backup & failed release
             self.assertEqual(list(lib_parent.glob(".keyhole-backup-*")), [])
             self.assertEqual(list((paths["lib_dst"] / "releases").iterdir()), [prior_rel])
             self.assertEqual(_run_preflight_in_conditional(paths).returncode, 0)
 
-            # 3. Unverified rollback (visudo fails during both post-activation AND rollback verification):
-            #    MUST NOT delete the backup directory or prior release!
+            # 3. Unverified rollback under Strict Mode (visudo fails during both post-activation & rollback):
+            #    MUST retain backup + prior release AND disable Strict Mode so normal sudo is available!
+            paths["sudoers_strict"].write_text("# strict rule\n", encoding="utf-8")
+            os.chmod(paths["sudoers_strict"], 0o440)
             paths["stub_visudo"].write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
-            res_unverified_rb = _run_coordinated_upgrade(paths, pub_src=str(pub_next))
+            res_unverified_rb = _run_coordinated_upgrade(
+                paths,
+                pub_src=str(pub_next),
+                pending_vault=str(pending_next),
+            )
             self.assertNotEqual(res_unverified_rb.returncode, 0)
             self.assertIn("retaining backup", res_unverified_rb.stderr.lower())
-            # Prior release & backup MUST still exist on disk!
+            # Strict Mode MUST NOT be retained after unverified rollback!
+            self.assertFalse(paths["sudoers_strict"].exists())
             retained_backups = list(lib_parent.glob(".keyhole-backup-*"))
             self.assertEqual(len(retained_backups), 1)
             self.assertTrue((retained_backups[0] / "authorized.pub").is_file())
+            self.assertTrue((retained_backups[0] / "vault.enc").is_file())
+            self.assertTrue((retained_backups[0] / "sudoers-strict").is_file())
             self.assertTrue(prior_rel.is_dir())
             self.assertEqual((paths["lib_dst"] / "current").resolve(), prior_rel)
             self.assertEqual(paths["auth_pub"].read_text(encoding="utf-8"), prior_pub)
+            self.assertEqual(paths["vault_file"].read_text(encoding="utf-8"), prior_vault)
             # Restore visudo stub and confirm prior stack is still fully functional!
             paths["stub_visudo"].write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
             self.assertEqual(_run_preflight_in_conditional(paths).returncode, 0)
+
+    def test_transitional_union_keys_active_during_vault_promotion_and_mismatched_pub_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = _setup_mock_recovery_stack(root)
+            paths["sudoers_strict"].write_text("# strict rule\n", encoding="utf-8")
+            os.chmod(paths["sudoers_strict"], 0o440)
+
+            old_vault_doc = json.loads(paths["vault_file"].read_text(encoding="utf-8"))
+            old_prim = old_vault_doc["primary_public_b64"]
+            old_rec = old_vault_doc["recovery_public_b64"]
+
+            pending_new = paths["user_data_dir"] / "vault.enc.pending"
+            pub_new = root / "pub_new.pub"
+            pub_new_content, new_prim, new_rec = _make_vault_and_pub(pending_new, pub_new)
+
+            # 1. Passing pub_new WITHOUT --pending-vault (mismatched with active vault.enc) MUST be refused!
+            bad_rot = _run_coordinated_upgrade(paths, pub_src=str(pub_new))
+            self.assertNotEqual(bad_rot.returncode, 0)
+            self.assertIn("do not match", bad_rot.stderr.lower())
+            self.assertIn(old_prim, paths["auth_pub"].read_text(encoding="utf-8"))
+
+            # 2. Passing pub_new WITH --pending-vault installs transitional union (old U new)
+            #    BEFORE promoting vault.enc.pending -> vault.enc, then narrows to new keys only!
+            snapshot_file = root / "pub_during_promotion.txt"
+            snapshot_hook = (
+                '_real_promote="$(declare -f promote_user_vault_atomically)"\n'
+                'eval "${_real_promote/promote_user_vault_atomically/_orig_promote_user_vault_atomically}"\n'
+                'promote_user_vault_atomically() {\n'
+                f'  cp "$AUTH_PUB_DST" "{snapshot_file}"\n'
+                '  _orig_promote_user_vault_atomically "$@"\n'
+                '}\n'
+            )
+            ok_rot = _run_coordinated_upgrade(
+                paths,
+                pub_src=str(pub_new),
+                pending_vault=str(pending_new),
+                extra_bash_before=snapshot_hook,
+            )
+            self.assertEqual(ok_rot.returncode, 0, ok_rot.stderr + ok_rot.stdout)
+
+            # At the exact instant vault.enc was promoted, BOTH old and new primary+recovery keys were active!
+            union_text = snapshot_file.read_text(encoding="utf-8")
+            self.assertIn(f"{old_prim} primary", union_text)
+            self.assertIn(f"{old_rec} recovery", union_text)
+            self.assertIn(f"{new_prim} primary", union_text)
+            self.assertIn(f"{new_rec} recovery", union_text)
+
+            # After completion: narrowed to new keys only, vault.enc updated, pending removed, Strict Mode kept!
+            final_pub = paths["auth_pub"].read_text(encoding="utf-8")
+            self.assertEqual(final_pub, pub_new_content)
+            self.assertNotIn(old_prim, final_pub)
+            final_vault = json.loads(paths["vault_file"].read_text(encoding="utf-8"))
+            self.assertEqual(final_vault["primary_public_b64"], new_prim)
+            self.assertEqual(final_vault["recovery_public_b64"], new_rec)
+            self.assertFalse(pending_new.exists())
+            self.assertTrue(paths["sudoers_strict"].is_file())
+            self.assertEqual(_run_preflight_in_conditional(paths).returncode, 0)
+
+    def test_cli_lock_vault_stages_rotation_without_overwriting_active_vault(self) -> None:
+        cli_bin = REPO_ROOT / "backend" / "keyhole"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            xdg_cfg = root / "config"
+            xdg_data = root / "data"
+            xdg_state = root / "state"
+            vault_dir = xdg_data / "keyhole"
+            vault_dir.mkdir(parents=True)
+
+            # Pre-existing active vault.enc
+            active_vault = vault_dir / "vault.enc"
+            _, old_prim, old_rec = _make_vault_and_pub(active_vault, root / "old.pub")
+
+            # Run lock-vault with is_privilege_helper_installed mocked True -> MUST stage to vault.enc.pending!
+            req = json.dumps(
+                {
+                    "target_kind": "root",
+                    "adapter": "openmw",
+                    "passphrase": "new-secret-passphrase",
+                    "milestones": [{"kind": "spell_cast", "key": "recall", "meta": {}, "label": "Cast Recall"}],
+                }
+            )
+            env = os.environ.copy()
+            env["XDG_CONFIG_HOME"] = str(xdg_cfg)
+            env["XDG_DATA_HOME"] = str(xdg_data)
+            env["XDG_STATE_HOME"] = str(xdg_state)
+            code = (
+                f"import sys; sys.path.insert(0, {str(REPO_ROOT / 'backend')!r}); "
+                "from unittest import mock; import keyhole_core.cli as c; "
+                "mock.patch.object(c, 'is_privilege_helper_installed', return_value=True).start(); "
+                "raise SystemExit(c.main(['lock-vault']))"
+            )
+            proc = subprocess.run(
+                ["/usr/bin/python3", "-c", code],
+                input=req,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            res = json.loads(proc.stdout)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["staged_rotation"])
+            # Active vault.enc MUST STILL hold the old keys (untouched until authorized)!
+            still_active = json.loads(active_vault.read_text(encoding="utf-8"))
+            self.assertEqual(still_active["primary_public_b64"], old_prim)
+            self.assertEqual(still_active["recovery_public_b64"], old_rec)
+            # New keys were staged in vault.enc.pending + authorized.pub.pending!
+            pending_vault = json.loads((vault_dir / "vault.enc.pending").read_text(encoding="utf-8"))
+            self.assertEqual(pending_vault["primary_public_b64"], res["primary_public_b64"])
+            self.assertEqual(pending_vault["recovery_public_b64"], res["recovery_public_b64"])
+            self.assertNotEqual(pending_vault["primary_public_b64"], old_prim)
+            pending_pub_text = (vault_dir / "authorized.pub.pending").read_text(encoding="utf-8")
+            self.assertIn(res["primary_public_b64"], pending_pub_text)
+            self.assertIn(res["recovery_public_b64"], pending_pub_text)
 
 
 if __name__ == "__main__":

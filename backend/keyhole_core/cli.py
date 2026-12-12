@@ -59,6 +59,7 @@ from .vault import (
     load_vault,
     match_live_trigger,
     unlock_vault_key,
+    vault_exists,
     vault_summary,
 )
 
@@ -101,15 +102,22 @@ def cmd_status(_args: argparse.Namespace) -> int:
     st = load_state()
     v = vault_summary()
     keys_auth = (
-        are_vault_keys_authorized(str(v.get("primary_public_b64", "")))
+        are_vault_keys_authorized(
+            str(v.get("primary_public_b64", "")),
+            str(v.get("recovery_public_b64", "")),
+        )
         if v.get("configured")
         else False
     )
     priv_installed = is_privilege_helper_installed()
     priv_compatible = is_privilege_helper_compatible() if priv_installed else False
-    # Clean up stale authorized.pub.pending once root keys match vault.enc and helper is compatible.
     pending_pub = VAULT_PATH.parent / "authorized.pub.pending"
-    if keys_auth and priv_compatible and pending_pub.is_file():
+    pending_vault = VAULT_PATH.with_name("vault.enc.pending")
+    has_pending_rotation = pending_vault.is_file() and pending_pub.is_file()
+
+    # Clean up stale authorized.pub.pending only when no staged rotation is awaiting activation
+    # and active root keys match vault.enc with a compatible verifier.
+    if not has_pending_rotation and keys_auth and priv_compatible and pending_pub.is_file():
         try:
             pending_pub.unlink()
         except OSError:
@@ -126,6 +134,7 @@ def cmd_status(_args: argparse.Namespace) -> int:
         "privilege_installed": priv_installed,
         "privilege_compatible": priv_compatible,
         "keys_authorized": keys_auth,
+        "has_pending_rotation": has_pending_rotation,
         "gocryptfs_available": is_gocryptfs_available(),
         "folders": list_folder_vaults(),
         "cooldown_remaining": st.remaining_cooldown(),
@@ -280,12 +289,21 @@ def cmd_lock_vault(_args: argparse.Namespace) -> int:
             )
             return 0
 
+        # When rotating an existing root vault while the privilege helper is installed,
+        # stage the new vault to vault.enc.pending so the active vault.enc continues to
+        # match /etc/keyhole/authorized.pub until setup-privilege.sh performs the
+        # transitional union key rotation and atomic promotion.
+        priv_installed = is_privilege_helper_installed()
+        staged_rotation = vault_exists() and priv_installed
+        target_vault_path = VAULT_PATH.with_name("vault.enc.pending") if staged_rotation else VAULT_PATH
+
         result = create_vault(
             milestones=milestones,
             passphrase=passphrase,
             adapter=adapter,
             save_path=save_path,
             paranoid_mode=paranoid,
+            vault_path=target_vault_path,
         )
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"ok": False, "error": str(exc)}))
@@ -299,24 +317,28 @@ def cmd_lock_vault(_args: argparse.Namespace) -> int:
     save_config(cfg)
 
     pending_pub = VAULT_PATH.parent / "authorized.pub.pending"
-    pending_pub.write_text(
+    pending_pub_tmp = pending_pub.with_suffix(".tmp")
+    pending_pub_tmp.write_text(
         authorized_pub_contents(result.primary_public_b64, result.recovery_public_b64),
         encoding="utf-8",
     )
-    os.chmod(pending_pub, 0o600)
+    os.chmod(pending_pub_tmp, 0o600)
+    pending_pub_tmp.replace(pending_pub)
 
     print(
         json.dumps(
             {
                 "ok": True,
                 "target_kind": "root",
+                "staged_rotation": staged_rotation,
+                "pending_vault": str(target_vault_path) if staged_rotation else "",
                 "step_count": result.step_count,
                 "paranoid_mode": result.paranoid_mode,
                 "primary_public_b64": result.primary_public_b64,
                 "recovery_public_b64": result.recovery_public_b64,
                 "recovery_key": result.recovery_key_formatted,
                 "authorized_pub_pending": str(pending_pub),
-                "privilege_installed": is_privilege_helper_installed(),
+                "privilege_installed": priv_installed,
             }
         )
     )

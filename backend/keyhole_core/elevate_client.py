@@ -55,20 +55,34 @@ def is_privilege_helper_compatible(elevate_binary: str = ELEVATE_BINARY) -> bool
     return get_installed_elevate_protocol_version(elevate_binary) == ELEVATE_PROTOCOL_VERSION
 
 
-def are_vault_keys_authorized(primary_public_b64: str) -> bool:
-    """Return True if primary_public_b64 is currently present in /etc/keyhole/authorized.pub."""
-    if not primary_public_b64 or not AUTHORIZED_PUB_PATH.is_file():
+def are_vault_keys_authorized(
+    primary_public_b64: str,
+    recovery_public_b64: str = "",
+    *,
+    authorized_pub_path: Path = AUTHORIZED_PUB_PATH,
+) -> bool:
+    """Return True if primary (and recovery, if given) keys are present in authorized.pub."""
+    if not primary_public_b64 or not authorized_pub_path.is_file():
         return False
+    primary_want = primary_public_b64.strip()
+    recovery_want = recovery_public_b64.strip()
+    has_primary = False
+    has_recovery = not bool(recovery_want)
     try:
-        for line in AUTHORIZED_PUB_PATH.read_text(encoding="utf-8").splitlines():
+        for line in authorized_pub_path.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
-            if stripped.split()[0] == primary_public_b64.strip():
-                return True
+            parts = stripped.split()
+            key_tok = parts[0]
+            tag = parts[1].lower() if len(parts) > 1 else ""
+            if key_tok == primary_want and tag != "recovery":
+                has_primary = True
+            if recovery_want and key_tok == recovery_want and tag == "recovery":
+                has_recovery = True
     except OSError:
         return False
-    return False
+    return has_primary and has_recovery
 
 
 def _read_proc_ppid_and_starttime(pid: int) -> tuple[int, int] | None:

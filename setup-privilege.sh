@@ -24,20 +24,20 @@ usage() {
 Usage: setup-privilege.sh <command> [options]
 
 Commands:
-  install --user <username> [--pub <authorized.pub>]
+  install --user <username> [--pub <authorized.pub>] [--vault <vault.enc>]
       Install/upgrade root-owned keyhole-elevate, root-owned recovery CLI (/usr/local/bin/keyhole +
       versioned /usr/local/lib/keyhole/releases/), authorized public keys, and base sudoers rule
-      atomically with live compatibility verification and verified rollback on failure.
-  update-keys [--pub <authorized.pub>]
+      atomically with live compatibility + vault-key verification and verified rollback on failure.
+  update-keys [--user <username>] [--pub <authorized.pub>] [--vault <vault.enc>] [--pending-vault <vault.enc.pending>]
       Atomically switch verifier + recovery CLI/library via /usr/local/lib/keyhole/current and
-      update /etc/keyhole/authorized.pub (preserving existing keys if --pub is omitted), retaining
-      the prior working stack until activation or rollback is verified.
-  strict --user <username> --enable | --disable
+      perform a transitional union key rotation + pending vault promotion, verifying the installed
+      keys match the user's current recovery vault before retaining or restoring Strict Mode.
+  strict --user <username> [--vault <vault.enc>] --enable | --disable
       Toggle Strict Mode (disables normal password sudo for <username>, keeping
-      only keyhole-elevate + verified root-owned offline recovery CLI).
-  verify-recovery
-      Verify all root-owned recovery binaries, active release tree, keys, sudoers rules, and live
-      verifier/client handshake compatibility.
+      only keyhole-elevate + verified root-owned offline recovery CLI matching <username>'s vault).
+  verify-recovery [--user <username>] [--vault <vault.enc>]
+      Verify all root-owned recovery binaries, active release tree, keys matching the recovery vault,
+      sudoers rules, and live verifier/client handshake compatibility.
   uninstall
       Remove keyhole-elevate, /usr/local/bin/keyhole, /usr/local/lib/keyhole, sudoers drop-ins, and /etc/keyhole.
 USAGE
@@ -287,6 +287,204 @@ PY
   return 0
 }
 
+resolve_user_vault_path() {
+  local target_user="${1:-}"
+  if [[ -n ${VAULT_PATH_OVERRIDE:-} ]]; then
+    printf '%s' "$VAULT_PATH_OVERRIDE"
+    return 0
+  fi
+  if [[ -z $target_user && -n ${SUDO_USER:-} && ${SUDO_USER} != "root" ]]; then
+    target_user="$SUDO_USER"
+  fi
+  if [[ -z $target_user ]]; then
+    return 0
+  fi
+  local user_home
+  user_home=$(/usr/bin/python3 -I -B -c 'import pwd, sys; print(pwd.getpwnam(sys.argv[1]).pw_dir)' "$target_user" 2>/dev/null) || return 1
+  printf '%s/.local/share/keyhole/vault.enc' "$user_home"
+  return 0
+}
+
+validate_vault_matches_authorized_pub() {
+  local pub_path="$1"
+  local vault_path="$2"
+  [[ -f $pub_path && ! -L $pub_path ]] || {
+    echo "Recovery check failed: missing regular key file $pub_path" >&2
+    return 1
+  }
+  [[ -f $vault_path && ! -L $vault_path ]] || {
+    echo "Recovery check failed: missing regular recovery vault $vault_path" >&2
+    return 1
+  }
+  /usr/bin/python3 -I -B - "$pub_path" "$vault_path" <<'PY' || return 1
+import base64, json, sys
+from pathlib import Path
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+pub_path = Path(sys.argv[1])
+vault_path = Path(sys.argv[2])
+
+vault = json.loads(vault_path.read_text(encoding="utf-8"))
+if not isinstance(vault, dict) or vault.get("version") != 1:
+    sys.stderr.write(f"Recovery check failed: invalid or unsupported vault format at {vault_path}\n")
+    sys.exit(1)
+
+want_primary = str(vault.get("primary_public_b64", "")).strip()
+want_recovery = str(vault.get("recovery_public_b64", "")).strip()
+if not want_primary or not want_recovery:
+    sys.stderr.write(f"Recovery check failed: vault {vault_path} is missing primary or recovery public keys\n")
+    sys.exit(1)
+
+Ed25519PublicKey.from_public_bytes(base64.b64decode(want_primary))
+Ed25519PublicKey.from_public_bytes(base64.b64decode(want_recovery))
+
+found_primary = False
+found_recovery = False
+for raw in pub_path.read_text(encoding="utf-8").splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    parts = line.split()
+    tok = parts[0]
+    Ed25519PublicKey.from_public_bytes(base64.b64decode(tok))
+    tag = parts[1].lower() if len(parts) > 1 else ""
+    if tok == want_primary and tag != "recovery":
+        found_primary = True
+    if tok == want_recovery and tag == "recovery":
+        found_recovery = True
+
+if not (found_primary and found_recovery):
+    sys.stderr.write(
+        f"Recovery check failed: installed keys in {pub_path} do not match current recovery vault {vault_path} "
+        f"(primary_match={found_primary}, recovery_match={found_recovery})\n"
+    )
+    sys.exit(1)
+PY
+  return 0
+}
+
+build_union_authorized_pub() {
+  local old_pub="$1"
+  local new_pub="$2"
+  local out_pub="$3"
+  /usr/bin/python3 -I -B - "$old_pub" "$new_pub" "$out_pub" <<'PY' || return 1
+import base64, sys
+from pathlib import Path
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+old_path, new_path, out_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+seen = set()
+lines = ["# Keyhole transitional union authorized Ed25519 public keys (root-owned)"]
+for src in (old_path, new_path):
+    if not src.is_file() or src.is_symlink():
+        continue
+    for raw in src.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        tok = parts[0]
+        Ed25519PublicKey.from_public_bytes(base64.b64decode(tok))
+        tag = parts[1].lower() if len(parts) > 1 else "primary"
+        key = (tok, tag)
+        if key not in seen:
+            seen.add(key)
+            lines.append(f"{tok} {tag}")
+out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+  chmod 0644 "$out_pub" || return 1
+  return 0
+}
+
+promote_user_vault_atomically() {
+  local src_vault="$1"
+  local dst_vault="$2"
+  local target_user="${3:-}"
+  [[ -f $src_vault && ! -L $src_vault ]] || {
+    echo "Vault promotion failed: missing regular source vault $src_vault" >&2
+    return 1
+  }
+  local dst_dir
+  dst_dir="$(dirname "$dst_vault")"
+  [[ -d $dst_dir && ! -L $dst_dir ]] || {
+    echo "Vault promotion failed: missing non-symlink vault directory $dst_dir" >&2
+    return 1
+  }
+  if [[ -L $dst_vault ]]; then
+    echo "Vault promotion failed: refusing symlink destination $dst_vault" >&2
+    return 1
+  fi
+
+  local owner_uid owner_gid
+  if [[ $(id -u) -eq 0 && -n $target_user ]]; then
+    owner_uid=$(id -u "$target_user") || return 1
+    owner_gid=$(id -g "$target_user") || return 1
+    local dir_uid
+    dir_uid=$(stat -c '%u' "$dst_dir") || return 1
+    [[ $dir_uid -eq $owner_uid ]] || {
+      echo "Vault promotion failed: $dst_dir is not owned by $target_user" >&2
+      return 1
+    }
+    if [[ -f $dst_vault ]]; then
+      local cur_uid
+      cur_uid=$(stat -c '%u' "$dst_vault") || return 1
+      [[ $cur_uid -eq $owner_uid ]] || {
+        echo "Vault promotion failed: $dst_vault is not owned by $target_user" >&2
+        return 1
+      }
+    fi
+  else
+    owner_uid=$(stat -c '%u' "$dst_dir") || return 1
+    owner_gid=$(stat -c '%g' "$dst_dir") || return 1
+  fi
+
+  /usr/bin/python3 -I -B - "$src_vault" "$dst_vault" "$owner_uid" "$owner_gid" <<'PY' || return 1
+import os, stat, sys
+from pathlib import Path
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+uid = int(sys.argv[3])
+gid = int(sys.argv[4])
+
+src_fd = os.open(str(src), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+try:
+    st = os.fstat(src_fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("Source vault is not a regular file")
+    if st.st_size > 1024 * 1024:
+        raise ValueError("Source vault exceeds size limit")
+    data = os.read(src_fd, st.st_size + 1)
+finally:
+    os.close(src_fd)
+
+tmp = dst.with_name(f".{dst.name}.new.{os.getpid()}")
+tmp_fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+try:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(tmp_fd, view[written:])
+        if n <= 0:
+            raise OSError("Short write promoting vault")
+        written += n
+    os.fchmod(tmp_fd, 0o600)
+    if os.geteuid() == 0:
+        os.fchown(tmp_fd, uid, gid)
+    os.fsync(tmp_fd)
+finally:
+    os.close(tmp_fd)
+
+os.replace(str(tmp), str(dst))
+dfd = os.open(str(dst.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+try:
+    os.fsync(dfd)
+finally:
+    os.close(dfd)
+PY
+  return 0
+}
+
 verify_stack_handshake() {
   local elevate_bin="$1"
   local lib_dir="$2"
@@ -438,6 +636,9 @@ resolve_and_verify_active_lib_dir() {
 }
 
 verify_recovery_available() {
+  local target_user="${1:-${TARGET_USER:-}}"
+  local require_vault_match="${2:-0}"
+
   assert_root_owned_safe "$ELEVATE_DST" f || return 1
   assert_root_owned_safe "$CLI_DST" f || return 1
   local ACTIVE_LIB_DIR=""
@@ -447,6 +648,21 @@ verify_recovery_available() {
   assert_root_owned_safe "$SUDOERS_BASE" f || return 1
 
   validate_authorized_pub_file "$AUTH_PUB_DST" || return 1
+
+  # Confirm installed keys actually match the user's current recovery vault (not just syntax!).
+  local vault_file=""
+  vault_file="$(resolve_user_vault_path "$target_user")" || {
+    echo "Recovery check failed: cannot resolve recovery vault path for user '$target_user'" >&2
+    return 1
+  }
+  if [[ -n $vault_file ]]; then
+    if [[ -f $vault_file || $require_vault_match -eq 1 || -f $SUDOERS_STRICT ]]; then
+      validate_vault_matches_authorized_pub "$AUTH_PUB_DST" "$vault_file" || return 1
+    fi
+  elif [[ $require_vault_match -eq 1 || -f $SUDOERS_STRICT ]]; then
+    echo "Recovery check failed: cannot verify vault-to-key match without target user or --vault" >&2
+    return 1
+  fi
 
   # Confirm base sudoers drop-in is valid.
   visudo -cf "$SUDOERS_BASE" >/dev/null || {
@@ -480,8 +696,11 @@ _atomic_switch_current() {
 }
 
 _verify_live_post_activation() {
+  local target_user="${1:-${TARGET_USER:-}}"
+  local require_vault_match="${2:-0}"
+
   if [[ -f $AUTH_PUB_DST && -f $SUDOERS_BASE ]]; then
-    verify_recovery_available || return 1
+    verify_recovery_available "$target_user" "$require_vault_match" || return 1
     return 0
   fi
   assert_root_owned_safe "$ELEVATE_DST" f || return 1
@@ -497,21 +716,60 @@ _verify_live_post_activation() {
   return 0
 }
 
-# Stage an immutable versioned release, verify live handshake compatibility before switching,
-# switch verifier + recovery CLI/library atomically via /usr/local/lib/keyhole/current,
-# keep a working recovery path through interruptions, and retain the prior stack + backups
-# until EITHER activation OR rollback has been verified.
+# Stage an immutable versioned release, verify live handshake compatibility and vault-to-key
+# correspondence before switching, switch verifier + recovery CLI/library atomically via
+# /usr/local/lib/keyhole/current, rotate keys via a transitional union window before promoting
+# vault.enc.pending -> vault.enc, keep a working recovery path through interruptions, and
+# retain the prior stack + backups until EITHER activation OR rollback has been verified.
 coordinated_upgrade_stack() {
   local pub_src="${1:-}"
   local base_rule="${2:-}"
+  local pending_vault="${3:-}"
+  local target_user="${4:-${TARGET_USER:-}}"
 
   [[ -f $ELEVATE_SRC && ! -L $ELEVATE_SRC ]] || { echo "Missing verifier source: $ELEVATE_SRC" >&2; return 1; }
   [[ -d $CORE_SRC && ! -L $CORE_SRC ]] || { echo "Missing core library source: $CORE_SRC" >&2; return 1; }
 
-  if [[ -n $pub_src ]]; then
+  local vault_dst=""
+  vault_dst="$(resolve_user_vault_path "$target_user")" || {
+    echo "Failed to resolve recovery vault path for user '$target_user'" >&2
+    return 1
+  }
+
+  local require_vault_match=0
+  if [[ -f $SUDOERS_STRICT || -n $pending_vault ]]; then
+    require_vault_match=1
+  fi
+
+  if [[ -n $pending_vault ]]; then
+    [[ -n $pub_src ]] || { echo "Rotating a pending vault requires --pub <authorized.pub.pending>" >&2; return 1; }
+    [[ -n $vault_dst ]] || { echo "Rotating a pending vault requires --user or --vault" >&2; return 1; }
+    [[ -f $pending_vault && ! -L $pending_vault ]] || { echo "Invalid pending vault: $pending_vault" >&2; return 1; }
+    local pending_dir dst_dir
+    pending_dir="$(readlink -f "$(dirname "$pending_vault")")" || return 1
+    dst_dir="$(readlink -f "$(dirname "$vault_dst")")" || return 1
+    [[ $pending_dir == "$dst_dir" ]] || {
+      echo "Refusing pending vault outside user's Keyhole data directory ($dst_dir)" >&2
+      return 1
+    }
     validate_authorized_pub_file "$pub_src" || return 1
+    validate_vault_matches_authorized_pub "$pub_src" "$pending_vault" || return 1
+  elif [[ -n $pub_src ]]; then
+    validate_authorized_pub_file "$pub_src" || return 1
+    if [[ -n $vault_dst && ( -f $vault_dst || $require_vault_match -eq 1 ) ]]; then
+      validate_vault_matches_authorized_pub "$pub_src" "$vault_dst" || return 1
+    elif [[ $require_vault_match -eq 1 ]]; then
+      echo "Refusing key update under Strict Mode without verifiable recovery vault (--user or --vault)." >&2
+      return 1
+    fi
   elif [[ -f $AUTH_PUB_DST ]]; then
     validate_authorized_pub_file "$AUTH_PUB_DST" || return 1
+    if [[ -n $vault_dst && ( -f $vault_dst || $require_vault_match -eq 1 ) ]]; then
+      validate_vault_matches_authorized_pub "$AUTH_PUB_DST" "$vault_dst" || return 1
+    elif [[ $require_vault_match -eq 1 ]]; then
+      echo "Refusing upgrade under Strict Mode without verifiable recovery vault (--user or --vault)." >&2
+      return 1
+    fi
   fi
 
   local lib_parent releases_dir
@@ -577,8 +835,8 @@ coordinated_upgrade_stack() {
 
   # 3. Snapshot prior live state (prior release + backup retained until activation or rollback is verified).
   local had_current=0 prev_current_target="" prev_rel_abs=""
-  local had_elevate=0 had_cli=0 had_pub=0 had_sudoers=0 had_strict=0 had_legacy_core=0
-  local need_dispatcher_install=0 strict_suspended=0
+  local had_elevate=0 had_cli=0 had_pub=0 had_sudoers=0 had_strict=0 had_legacy_core=0 had_vault=0
+  local need_dispatcher_install=0 strict_suspended=0 vault_promoted=0 has_union_pub=0
 
   if [[ -L "$LIB_DST/current" ]]; then
     prev_current_target="$(readlink "$LIB_DST/current")" || { rm -rf "$stage" "$backup" "$new_rel"; return 1; }
@@ -608,6 +866,19 @@ coordinated_upgrade_stack() {
     cp -p "$SUDOERS_STRICT" "$backup/sudoers-strict" || { rm -rf "$stage" "$backup" "$new_rel"; return 1; }
     had_strict=1
   fi
+  if [[ -n $pending_vault && -n $vault_dst && -f $vault_dst && ! -L $vault_dst ]]; then
+    cp -p "$vault_dst" "$backup/vault.enc" || { rm -rf "$stage" "$backup" "$new_rel"; return 1; }
+    had_vault=1
+  fi
+
+  # Pre-build transitional union authorized.pub (old keys U new keys) before live activation.
+  if [[ -n $pub_src && $had_pub -eq 1 ]]; then
+    if ! build_union_authorized_pub "$backup/authorized.pub" "$pub_src" "$stage/authorized.pub.union"; then
+      rm -rf "$stage" "$backup" "$new_rel"
+      return 1
+    fi
+    has_union_pub=1
+  fi
 
   if [[ $had_elevate -ne 1 || $had_cli -ne 1 ]] ||
      ! cmp -s "$ELEVATE_DST" "$stage/elevate-dispatcher" ||
@@ -615,12 +886,25 @@ coordinated_upgrade_stack() {
     need_dispatcher_install=1
   fi
 
-  # Verified rollback: checks EVERY restore step (never ignores failures) and retains $backup +
-  # prior release on disk unless rollback completes cleanly AND passes verification.
+  # Verified rollback: checks EVERY restore step (never ignores failures), preserves working
+  # recovery keys across vault restoration, and retains $backup + prior release unless rollback
+  # completes cleanly AND passes verification (including vault-to-key correspondence).
   _rollback_upgrade() {
     echo "Upgrade failed — attempting verified rollback to previous Keyhole stack." >&2
     rm -f "$ELEVATE_DST.new" "$CLI_DST.new" "$AUTH_PUB_DST.new" "$SUDOERS_BASE.new" "$SUDOERS_STRICT.new"
     local rollback_ok=1
+
+    # Keep transitional union keys active while restoring vault.enc so recovery stays valid if interrupted.
+    if [[ $vault_promoted -eq 1 ]]; then
+      if [[ $has_union_pub -eq 1 ]]; then
+        (_install_file 0644 "$stage/authorized.pub.union" "$AUTH_PUB_DST.new" && mv -f "$AUTH_PUB_DST.new" "$AUTH_PUB_DST") || rollback_ok=0
+      fi
+      if [[ $had_vault -eq 1 ]]; then
+        promote_user_vault_atomically "$backup/vault.enc" "$vault_dst" "$target_user" || rollback_ok=0
+      else
+        rm -f "$vault_dst" || rollback_ok=0
+      fi
+    fi
 
     if [[ $had_current -eq 1 ]]; then
       _atomic_switch_current "$prev_current_target" || rollback_ok=0
@@ -657,20 +941,20 @@ coordinated_upgrade_stack() {
       fi
     fi
 
-    # Verify rollback integrity BEFORE touching backups or re-enabling Strict Mode.
+    # Verify rollback integrity (including vault-to-key match!) BEFORE deleting backups or retaining Strict Mode.
     local rollback_verified=0
     if [[ $rollback_ok -eq 1 ]]; then
       if [[ $had_elevate -eq 0 && $had_cli -eq 0 ]]; then
         rollback_verified=1
       elif [[ $had_current -eq 1 ]]; then
-        if _verify_live_post_activation; then
+        if _verify_live_post_activation "$target_user" "$require_vault_match"; then
           rollback_verified=1
         fi
       elif [[ $had_elevate -eq 1 && $had_cli -eq 1 ]]; then
-        # Legacy pre-release stack restored: verify files, keys, and sudoers are intact.
         if assert_root_owned_safe "$ELEVATE_DST" f &&
            assert_root_owned_safe "$CLI_DST" f &&
            ([[ $had_pub -eq 0 ]] || validate_authorized_pub_file "$AUTH_PUB_DST") &&
+           ([[ $had_pub -eq 0 || -z $vault_dst || ! -f $vault_dst ]] || validate_vault_matches_authorized_pub "$AUTH_PUB_DST" "$vault_dst") &&
            ([[ $had_sudoers -eq 0 ]] || visudo -cf "$SUDOERS_BASE" >/dev/null); then
           rollback_verified=1
         fi
@@ -692,10 +976,14 @@ coordinated_upgrade_stack() {
       rm -rf "$stage" "$backup" "$new_rel"
       echo "Rollback verified; previous working Keyhole stack restored." >&2
     else
-      echo "Rollback could not be verified — retaining backup at $backup and prior release for manual recovery." >&2
-      if [[ $strict_suspended -eq 1 ]]; then
+      # Never retain Strict Mode when rollback could not verify matching recovery keys!
+      if [[ -f $SUDOERS_STRICT ]]; then
+        rm -f "$SUDOERS_STRICT" || true
+        echo "Strict Mode disabled because rollback could not be verified; normal sudo restored." >&2
+      elif [[ $strict_suspended -eq 1 ]]; then
         echo "Strict Mode remains temporarily disabled so normal sudo is available." >&2
       fi
+      echo "Rollback could not be verified — retaining backup at $backup and prior release for manual recovery." >&2
       rm -rf "$stage"
     fi
     return 1
@@ -703,8 +991,8 @@ coordinated_upgrade_stack() {
 
   # 4. If Strict Mode is active during a one-time legacy dispatcher install, suspend Strict Mode
   #    across the non-atomic legacy switch so an interruption (SIGKILL/power loss) still leaves
-  #    working normal sudo. Once dispatchers are installed, all subsequent switches are a single
-  #    atomic rename() of $LIB_DST/current.
+  #    working normal sudo. Once dispatchers are installed, release switches are atomic and key
+  #    rotations use a transitional union authorized.pub so recovery stays working at every step.
   if [[ $had_strict -eq 1 && $need_dispatcher_install -eq 1 ]]; then
     if ! rm -f "$SUDOERS_STRICT"; then
       echo "Failed to safely suspend Strict Mode before legacy migration; aborting untouched." >&2
@@ -714,7 +1002,11 @@ coordinated_upgrade_stack() {
     strict_suspended=1
   fi
 
-  # 5. Live activation: single atomic symlink switch on $LIB_DST/current (+ dispatchers/keys/sudoers).
+  # 5. Live activation:
+  #    (a) Atomic symlink switch on $LIB_DST/current (+ dispatchers/sudoers if needed)
+  #    (b) Transitional union authorized.pub (accepts BOTH old and new keys)
+  #    (c) Durable atomic promotion of vault.enc.pending -> vault.enc
+  #    (d) Atomic narrowing of authorized.pub to new keys only
   local commit_ok=1
   if ! _atomic_switch_current "releases/$new_rel_name"; then
     commit_ok=0
@@ -729,14 +1021,37 @@ coordinated_upgrade_stack() {
       fi
     fi
   fi
-  if [[ $commit_ok -eq 1 && -n $pub_src ]]; then
-    if ! (_install_file 0644 "$pub_src" "$AUTH_PUB_DST.new" && mv -f "$AUTH_PUB_DST.new" "$AUTH_PUB_DST"); then
-      commit_ok=0
-    fi
-  fi
   if [[ $commit_ok -eq 1 && -n $base_rule ]]; then
     if ! (_install_dir 0755 "$(dirname "$SUDOERS_BASE")" && _install_file 0440 "$stage/sudoers-base" "$SUDOERS_BASE.new" && mv -f "$SUDOERS_BASE.new" "$SUDOERS_BASE"); then
       commit_ok=0
+    fi
+  fi
+  if [[ $commit_ok -eq 1 && -n $pub_src ]]; then
+    if [[ -n $pending_vault ]]; then
+      # Phase 5b: install transitional union keys (old U new) BEFORE promoting vault.enc.pending.
+      if [[ $has_union_pub -eq 1 ]]; then
+        if ! (_install_file 0644 "$stage/authorized.pub.union" "$AUTH_PUB_DST.new" && mv -f "$AUTH_PUB_DST.new" "$AUTH_PUB_DST"); then
+          commit_ok=0
+        fi
+      else
+        if ! (_install_file 0644 "$pub_src" "$AUTH_PUB_DST.new" && mv -f "$AUTH_PUB_DST.new" "$AUTH_PUB_DST"); then
+          commit_ok=0
+        fi
+      fi
+      # Phase 5c: durably promote vault.enc.pending -> vault.enc while BOTH old and new keys are authorized.
+      if [[ $commit_ok -eq 1 ]]; then
+        if promote_user_vault_atomically "$pending_vault" "$vault_dst" "$target_user"; then
+          vault_promoted=1
+        else
+          commit_ok=0
+        fi
+      fi
+    fi
+    # Phase 5d: atomically install final authorized.pub (new keys matching promoted vault.enc).
+    if [[ $commit_ok -eq 1 ]]; then
+      if ! (_install_file 0644 "$pub_src" "$AUTH_PUB_DST.new" && mv -f "$AUTH_PUB_DST.new" "$AUTH_PUB_DST"); then
+        commit_ok=0
+      fi
     fi
   fi
 
@@ -745,13 +1060,14 @@ coordinated_upgrade_stack() {
     return 1
   fi
 
-  # 6. Post-activation verification on LIVE paths (rolls back if anything fails).
-  if ! _verify_live_post_activation; then
+  # 6. Post-activation verification on LIVE paths — verifies BOTH handshake compatibility AND
+  #    that installed authorized.pub matches the user's live recovery vault (rolls back on failure!).
+  if ! _verify_live_post_activation "$target_user" "$require_vault_match"; then
     _rollback_upgrade
     return 1
   fi
 
-  # Re-enable Strict Mode ONLY AFTER live activation has passed end-to-end verification.
+  # Re-enable Strict Mode ONLY AFTER live activation & vault-to-key verification passed.
   if [[ $strict_suspended -eq 1 && $had_strict -eq 1 ]]; then
     if ! (visudo -cf "$backup/sudoers-strict" >/dev/null &&
           _install_file 0440 "$backup/sudoers-strict" "$SUDOERS_STRICT.new" &&
@@ -762,7 +1078,10 @@ coordinated_upgrade_stack() {
     fi
   fi
 
-  # 7. Only AFTER verified activation (and Strict Mode restoration), prune superseded release & backup.
+  # 7. Only AFTER verified activation (and Strict Mode restoration), prune superseded files & backup.
+  if [[ $vault_promoted -eq 1 && -f $pending_vault && ! -L $pending_vault ]]; then
+    rm -f "$pending_vault"
+  fi
   if [[ $had_current -eq 1 && -n $prev_rel_abs && "$prev_rel_abs" != "$new_rel" && "$(dirname "$prev_rel_abs")" == "$(readlink -f "$releases_dir")" ]]; then
     rm -rf "$prev_rel_abs"
   fi
@@ -782,10 +1101,12 @@ main() {
       require_root
       local TARGET_USER=""
       local PUB_SRC=""
+      local VAULT_PATH_OVERRIDE=""
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --user) TARGET_USER="${2:-}"; shift 2 ;;
           --pub) PUB_SRC="${2:-}"; shift 2 ;;
+          --vault) VAULT_PATH_OVERRIDE="${2:-}"; shift 2 ;;
           *) echo "Unknown option: $1" >&2; exit 1 ;;
         esac
       done
@@ -803,7 +1124,7 @@ Defaults!$ELEVATE_DST env_reset
 $TARGET_USER ALL=(root) NOPASSWD: $ELEVATE_DST
 EOF
 )
-      if ! coordinated_upgrade_stack "$PUB_SRC" "$BASE_RULE"; then
+      if ! coordinated_upgrade_stack "$PUB_SRC" "$BASE_RULE" "" "$TARGET_USER"; then
         exit 1
       fi
       echo "Installed and verified root-owned $ELEVATE_DST, $CLI_DST, $LIB_DST, and $SUDOERS_BASE for user $TARGET_USER."
@@ -811,20 +1132,31 @@ EOF
 
     update-keys)
       require_root
+      local TARGET_USER=""
       local PUB_SRC=""
+      local PENDING_VAULT=""
+      local VAULT_PATH_OVERRIDE=""
       while [[ $# -gt 0 ]]; do
         case "$1" in
+          --user) TARGET_USER="${2:-}"; shift 2 ;;
           --pub) PUB_SRC="${2:-}"; shift 2 ;;
+          --pending-vault) PENDING_VAULT="${2:-}"; shift 2 ;;
+          --vault) VAULT_PATH_OVERRIDE="${2:-}"; shift 2 ;;
           *) echo "Unknown option: $1" >&2; exit 1 ;;
         esac
       done
+      if [[ -n $TARGET_USER ]]; then
+        validate_username "$TARGET_USER"
+      elif [[ -n ${SUDO_USER:-} && ${SUDO_USER} != "root" ]]; then
+        TARGET_USER="$SUDO_USER"
+      fi
       if [[ -n $PUB_SRC ]]; then
         [[ -f $PUB_SRC ]] || { echo "Valid --pub file required: $PUB_SRC" >&2; exit 1; }
       elif [[ ! -f $AUTH_PUB_DST ]]; then
         echo "Valid --pub file required (no existing $AUTH_PUB_DST found)" >&2
         exit 1
       fi
-      if ! coordinated_upgrade_stack "$PUB_SRC" ""; then
+      if ! coordinated_upgrade_stack "$PUB_SRC" "" "$PENDING_VAULT" "$TARGET_USER"; then
         exit 1
       fi
       echo "Updated and verified $ELEVATE_DST, $CLI_DST, $LIB_DST, and $AUTH_PUB_DST."
@@ -832,7 +1164,23 @@ EOF
 
     verify-recovery)
       require_root
-      if ! verify_recovery_available; then
+      local TARGET_USER=""
+      local VAULT_PATH_OVERRIDE=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --user) TARGET_USER="${2:-}"; shift 2 ;;
+          --vault) VAULT_PATH_OVERRIDE="${2:-}"; shift 2 ;;
+          *) echo "Unknown option: $1" >&2; exit 1 ;;
+        esac
+      done
+      if [[ -n $TARGET_USER ]]; then
+        validate_username "$TARGET_USER"
+      fi
+      local req_match=0
+      if [[ -n $TARGET_USER || -n $VAULT_PATH_OVERRIDE ]]; then
+        req_match=1
+      fi
+      if ! verify_recovery_available "$TARGET_USER" "$req_match"; then
         exit 1
       fi
       echo "Recovery verification passed."
@@ -842,9 +1190,11 @@ EOF
       require_root
       local TARGET_USER=""
       local ACTION=""
+      local VAULT_PATH_OVERRIDE=""
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --user) TARGET_USER="${2:-}"; shift 2 ;;
+          --vault) VAULT_PATH_OVERRIDE="${2:-}"; shift 2 ;;
           --enable) ACTION="enable"; shift ;;
           --disable) ACTION="disable"; shift ;;
           *) echo "Unknown option: $1" >&2; exit 1 ;;
@@ -854,8 +1204,8 @@ EOF
       validate_username "$TARGET_USER"
 
       if [[ $ACTION == "enable" ]]; then
-        if ! verify_recovery_available; then
-          echo "Refusing Strict Mode: root-owned recovery stack failed verification." >&2
+        if ! verify_recovery_available "$TARGET_USER" 1; then
+          echo "Refusing Strict Mode: root-owned recovery stack or vault-to-key match failed verification." >&2
           exit 1
         fi
         local STRICT_RULE
