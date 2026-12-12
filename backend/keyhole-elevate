@@ -9,9 +9,10 @@ Security properties:
 - When running as root (euid == 0), authorized keys path, socket directory, and
   target login shell are strictly hardcoded and cannot be overridden via CLI flags.
 - Verifies socket ownership and peer UID via SO_PEERCRED against SUDO_UID.
-- Generates a fresh 32-byte CSPRNG challenge nonce on every invocation.
+- Generates a fresh 32-byte CSPRNG challenge nonce on every invocation and binds the
+  Ed25519 signature end-to-end to (session_id, euid, pid, SUDO_UID, nonce).
 - Sends a 1-byte ACK (0x01) or NACK (0x00) back to the signer after verification.
-- Grants a root login shell ONLY upon valid Ed25519 signature over the nonce.
+- Grants a root login shell ONLY upon valid bound Ed25519 signature.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 PROD_AUTHORIZED_PUB = Path("/etc/keyhole/authorized.pub")
-CHALLENGE_PREFIX = b"keyhole-elevate-v1:"
+CHALLENGE_PREFIX = b"keyhole-elevate-v2:"
 SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
 ACK_OK = b"\x01"
 ACK_FAIL = b"\x00"
@@ -89,11 +90,25 @@ def _validate_socket_path(sock_arg: str, expected_uid: int, allowed_dir: Path) -
     return resolved_sock
 
 
-def _verify_any(keys: list[Ed25519PublicKey], nonce: bytes, signature: bytes) -> bool:
-    msg = CHALLENGE_PREFIX + nonce
+def _build_transcript(
+    session_id: bytes,
+    peer_uid: int,
+    peer_pid: int,
+    signer_uid: int,
+    nonce: bytes,
+) -> bytes:
+    return (
+        CHALLENGE_PREFIX
+        + session_id
+        + struct.pack("!III", peer_uid, peer_pid, signer_uid)
+        + nonce
+    )
+
+
+def _verify_any(keys: list[Ed25519PublicKey], transcript: bytes, signature: bytes) -> bool:
     for key in keys:
         try:
-            key.verify(signature, msg)
+            key.verify(signature, transcript)
             return True
         except InvalidSignature:
             continue
@@ -102,6 +117,7 @@ def _verify_any(keys: list[Ed25519PublicKey], nonce: bytes, signature: bytes) ->
 
 def _perform_verified_handshake(
     sock_path: Path,
+    session_id: bytes,
     expected_uid: int,
     keys: list[Ed25519PublicKey],
 ) -> bool:
@@ -118,7 +134,8 @@ def _perform_verified_handshake(
         if peer_uid != expected_uid:
             _fail(f"Peer UID mismatch (got {peer_uid}, expected {expected_uid})")
 
-        cli.sendall(nonce)
+        # Send 32-byte per-invocation session_id || 32-byte fresh CSPRNG nonce.
+        cli.sendall(session_id + nonce)
         sig = b""
         while len(sig) < 64:
             chunk = cli.recv(64 - len(sig))
@@ -126,7 +143,14 @@ def _perform_verified_handshake(
                 _fail("Peer closed socket before returning 64-byte signature")
             sig += chunk
 
-        verified = _verify_any(keys, nonce, sig)
+        transcript = _build_transcript(
+            session_id=session_id,
+            peer_uid=os.geteuid(),
+            peer_pid=os.getpid(),
+            signer_uid=expected_uid,
+            nonce=nonce,
+        )
+        verified = _verify_any(keys, transcript, sig)
         try:
             cli.sendall(ACK_OK if verified else ACK_FAIL)
         except OSError:
@@ -139,11 +163,19 @@ def main(argv: list[str]) -> int:
 
     parser = argparse.ArgumentParser(prog="keyhole-elevate")
     parser.add_argument("--auth-sock", required=True, help="One-shot Unix socket path")
+    parser.add_argument("--session-id", required=True, help="64-hex-char per-invocation session binding ID")
     if not is_root:
         parser.add_argument("--test-authorized-pub", required=True)
         parser.add_argument("--test-sock-dir", required=True)
         parser.add_argument("--test-exec", default="")
     args = parser.parse_args(argv)
+
+    try:
+        session_id = bytes.fromhex(args.session_id)
+    except ValueError:
+        _fail("Invalid --session-id hex encoding")
+    if len(session_id) != 32:
+        _fail("--session-id must decode to exactly 32 bytes")
 
     if is_root:
         sudo_uid_raw = os.environ.get("SUDO_UID")
@@ -164,7 +196,7 @@ def main(argv: list[str]) -> int:
     keys = _load_authorized_keys(pub_path, require_root_owner=require_root_owner)
     sock_path = _validate_socket_path(args.auth_sock, expected_uid, allowed_dir)
 
-    if not _perform_verified_handshake(sock_path, expected_uid, keys):
+    if not _perform_verified_handshake(sock_path, session_id, expected_uid, keys):
         _fail("Ed25519 signature verification failed", code=13)
 
     if not is_root:

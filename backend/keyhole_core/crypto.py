@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import struct
 from dataclasses import dataclass
 from typing import Any
 
@@ -331,6 +332,36 @@ def decrypt_vault_private_key(
     if len(priv_bytes) != 32:
         raise InvalidTag("Corrupted private key length")
     return priv_bytes
+
+
+ELEVATE_V2_PREFIX = b"keyhole-elevate-v2:"
+
+
+def build_elevate_transcript(
+    *,
+    session_id: bytes,
+    peer_uid: int,
+    peer_pid: int,
+    signer_uid: int,
+    nonce: bytes,
+) -> bytes:
+    """Construct the domain-separated, invocation-bound elevation handshake transcript."""
+    if len(session_id) != 32:
+        raise ValueError("session_id must be 32 bytes")
+    if len(nonce) != 32:
+        raise ValueError("nonce must be 32 bytes")
+    return (
+        ELEVATE_V2_PREFIX
+        + session_id
+        + struct.pack("!III", peer_uid, peer_pid, signer_uid)
+        + nonce
+    )
+
+
+def sign_elevate_transcript(private_key_bytes: bytes, transcript: bytes) -> bytes:
+    """Sign an invocation-bound elevation transcript with an Ed25519 private key."""
+    priv = Ed25519PrivateKey.from_private_bytes(private_key_bytes)
+    return priv.sign(transcript)
 
 
 def sign_challenge(private_key_bytes: bytes, challenge_nonce: bytes) -> bytes:
