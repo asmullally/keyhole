@@ -48,44 +48,22 @@ def _setup_mock_recovery_stack(root: Path) -> dict[str, Path]:
     """Create a real v2 recovery stack owned by current uid for Bash preflight & upgrade tests."""
     bin_dir = root / "bin"
     lib_dir = root / "lib" / "keyhole"
-    core_dir = lib_dir / "keyhole_core"
     etc_dir = root / "etc" / "keyhole"
     sudo_dir = root / "sudoers.d"
-    for d in (bin_dir, lib_dir, core_dir, etc_dir, sudo_dir):
+    for d in (bin_dir, lib_dir, etc_dir, sudo_dir):
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o755)
 
     elevate_dst = bin_dir / "keyhole-elevate"
-    shutil.copy2(ELEVATE_SRC, elevate_dst)
-    os.chmod(elevate_dst, 0o755)
-
-    _copy_core_tree(core_dir)
-
     cli_dst = bin_dir / "keyhole"
-    cli_dst.write_text(
-        "#!/usr/bin/python3 -I\n"
-        "import sys\n"
-        f"sys.path.insert(0, {str(lib_dir)!r})\n"
-        "from keyhole_core.cli import main\n"
-        "if __name__ == '__main__':\n"
-        "    raise SystemExit(main())\n",
-        encoding="utf-8",
-    )
-    os.chmod(cli_dst, 0o755)
-
     auth_pub = etc_dir / "authorized.pub"
-    _make_authorized_pub(auth_pub, include_recovery=True)
-
     sudoers_base = sudo_dir / "50-keyhole"
-    sudoers_base.write_text("# valid sudoers comment\n", encoding="utf-8")
-    os.chmod(sudoers_base, 0o440)
-
-    # Stub visudo on PATH so unit tests do not require root to invoke visudo.
+    sudoers_strict = sudo_dir / "99-keyhole-strict"
     stub_visudo = bin_dir / "visudo"
     stub_visudo.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
     os.chmod(stub_visudo, 0o755)
 
-    return {
+    paths = {
         "bin_dir": bin_dir,
         "elevate_dst": elevate_dst,
         "cli_dst": cli_dst,
@@ -93,8 +71,19 @@ def _setup_mock_recovery_stack(root: Path) -> dict[str, Path]:
         "etc_dir": etc_dir,
         "auth_pub": auth_pub,
         "sudoers_base": sudoers_base,
+        "sudoers_strict": sudoers_strict,
         "stub_visudo": stub_visudo,
     }
+
+    init_pub = root / "init.pub"
+    _make_authorized_pub(init_pub, include_recovery=True)
+    proc = _run_coordinated_upgrade(
+        paths,
+        pub_src=str(init_pub),
+        base_rule="# valid sudoers comment",
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    return paths
 
 
 def _run_preflight_in_conditional(paths: dict[str, Path]) -> subprocess.CompletedProcess[str]:
@@ -107,6 +96,7 @@ def _run_preflight_in_conditional(paths: dict[str, Path]) -> subprocess.Complete
         f'ETC_DIR="{paths["etc_dir"]}"\n'
         f'AUTH_PUB_DST="{paths["auth_pub"]}"\n'
         f'SUDOERS_BASE="{paths["sudoers_base"]}"\n'
+        f'SUDOERS_STRICT="{paths["sudoers_strict"]}"\n'
         'if ! verify_recovery_available; then\n'
         '  echo "PREFLIGHT_BLOCKED"\n'
         '  exit 42\n'
@@ -126,6 +116,7 @@ def _run_coordinated_upgrade(
     base_rule: str = "",
     elevate_src: Path = ELEVATE_SRC,
     core_src: Path = CORE_SRC,
+    extra_bash_before: str = "",
 ) -> subprocess.CompletedProcess[str]:
     script = (
         f'source "{SETUP_SCRIPT}"\n'
@@ -137,6 +128,8 @@ def _run_coordinated_upgrade(
         f'ETC_DIR="{paths["etc_dir"]}"\n'
         f'AUTH_PUB_DST="{paths["auth_pub"]}"\n'
         f'SUDOERS_BASE="{paths["sudoers_base"]}"\n'
+        f'SUDOERS_STRICT="{paths["sudoers_strict"]}"\n'
+        f"{extra_bash_before}\n"
         f'coordinated_upgrade_stack "{pub_src}" "{base_rule}"\n'
     )
     env = os.environ.copy()
@@ -152,9 +145,10 @@ class TestSetupPrivilegeScript(unittest.TestCase):
 
     def test_system_recovery_cli_uses_isolated_root_owned_library(self) -> None:
         src = SETUP_SCRIPT.read_text(encoding="utf-8")
-        # Must run under python3 -I and strictly load from root-owned $LIB_DST
-        self.assertIn("#!/usr/bin/python3 -I", src)
-        self.assertIn('sys.path.insert(0, "$LIB_DST")', src)
+        # Must run under python3 -IB and strictly load from active release under $LIB_DST/releases
+        self.assertIn("#!/usr/bin/python3 -IB", src)
+        self.assertIn('LIB_ROOT = Path("$LIB_DST")', src)
+        self.assertIn("sys.path.insert(0, str(active_release))", src)
         # Must NEVER embed mutable user checkout path ($REPO_DIR/backend) into /usr/local/bin/keyhole
         self.assertNotIn('sys.path.insert(0, "$REPO_DIR/backend")', src)
 
@@ -169,8 +163,9 @@ class TestSetupPrivilegeScript(unittest.TestCase):
     def test_preflight_passes_for_valid_stack_and_fails_closed_inside_conditional(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             paths = _setup_mock_recovery_stack(Path(td))
+            active_rel = (paths["lib_dst"] / "current").resolve()
 
-            # 1. Valid v2 stack passes preflight (including live end-to-end handshake!)
+            # 1. Valid v2 release stack passes preflight (including live end-to-end handshake!)
             ok = _run_preflight_in_conditional(paths)
             self.assertEqual(ok.returncode, 0, ok.stderr + ok.stdout)
             self.assertIn("PREFLIGHT_PASSED", ok.stdout)
@@ -189,8 +184,8 @@ class TestSetupPrivilegeScript(unittest.TestCase):
             self.assertIn("PREFLIGHT_BLOCKED", bad_key.stdout)
             _make_authorized_pub(paths["auth_pub"], include_recovery=True)
 
-            # 4. World-writable file nested inside LIB_DST MUST fail closed!
-            nested = paths["lib_dst"] / "keyhole_core" / "crypto.py"
+            # 4. World-writable file nested inside active release MUST fail closed!
+            nested = active_rel / "keyhole_core" / "crypto.py"
             os.chmod(nested, stat.S_IRUSR | stat.S_IWUSR | stat.S_IWOTH)
             bad_nested = _run_preflight_in_conditional(paths)
             self.assertEqual(bad_nested.returncode, 42, bad_nested.stdout + bad_nested.stderr)
@@ -204,9 +199,10 @@ class TestSetupPrivilegeScript(unittest.TestCase):
             self.assertIn("PREFLIGHT_BLOCKED", bad_sudo.stdout)
             paths["stub_visudo"].write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
 
-            # 6. Legacy v1 verifier paired with v2 recovery library MUST fail protocol compatibility!
-            orig_elevate = paths["elevate_dst"].read_bytes()
-            paths["elevate_dst"].write_text(
+            # 6. Legacy v1 verifier inside active release paired with v2 library MUST fail compatibility!
+            rel_elevate = active_rel / "keyhole-elevate"
+            orig_elevate = rel_elevate.read_bytes()
+            rel_elevate.write_text(
                 "#!/usr/bin/python3 -I\n"
                 "import sys\n"
                 "if '--help' in sys.argv:\n"
@@ -214,12 +210,12 @@ class TestSetupPrivilegeScript(unittest.TestCase):
                 "sys.exit(2)\n",
                 encoding="utf-8",
             )
-            os.chmod(paths["elevate_dst"], 0o755)
+            os.chmod(rel_elevate, 0o755)
             bad_compat = _run_preflight_in_conditional(paths)
             self.assertEqual(bad_compat.returncode, 42, bad_compat.stdout + bad_compat.stderr)
             self.assertIn("PREFLIGHT_BLOCKED", bad_compat.stdout)
-            paths["elevate_dst"].write_bytes(orig_elevate)
-            os.chmod(paths["elevate_dst"], 0o755)
+            rel_elevate.write_bytes(orig_elevate)
+            os.chmod(rel_elevate, 0o755)
 
             # 7. Failing recovery CLI (`keyhole recover --help`) MUST fail closed!
             paths["cli_dst"].write_text("#!/usr/bin/python3 -I\nimport sys\nsys.exit(1)\n", encoding="utf-8")
@@ -227,54 +223,122 @@ class TestSetupPrivilegeScript(unittest.TestCase):
             self.assertEqual(bad_cli.returncode, 42, bad_cli.stdout + bad_cli.stderr)
             self.assertIn("PREFLIGHT_BLOCKED", bad_cli.stdout)
 
-    def test_coordinated_upgrade_upgrades_v1_verifier_client_and_keys_together_and_rolls_back_on_error(self) -> None:
+    def test_atomic_release_switch_preserves_dispatchers_and_legacy_strict_migration_restores_strict(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             paths = _setup_mock_recovery_stack(root)
 
-            # Simulate an existing v1 installation (legacy verifier + legacy CLI + old keys)
-            legacy_verifier = "#!/usr/bin/python3 -I\n# LEGACY_V1_VERIFIER\nimport sys\nsys.exit(2)\n"
-            paths["elevate_dst"].write_text(legacy_verifier, encoding="utf-8")
-            os.chmod(paths["elevate_dst"], 0o755)
-            old_pub_content = paths["auth_pub"].read_text(encoding="utf-8")
+            # 1. Steady-state upgrade switches ONLY the atomic `current` symlink — dispatchers untouched!
+            orig_elevate_ino = os.stat(paths["elevate_dst"]).st_ino
+            orig_cli_ino = os.stat(paths["cli_dst"]).st_ino
+            orig_rel = (paths["lib_dst"] / "current").resolve()
 
-            new_pub = root / "new_authorized.pub"
-            new_pub_content = _make_authorized_pub(new_pub, include_recovery=True)
-
-            # 1. Coordinated upgrade (update-keys path) upgrades verifier + client + library + keys together!
-            up = _run_coordinated_upgrade(paths, pub_src=str(new_pub))
+            pub_v2 = root / "pub_v2.pub"
+            pub_v2_content = _make_authorized_pub(pub_v2, include_recovery=True)
+            up = _run_coordinated_upgrade(paths, pub_src=str(pub_v2))
             self.assertEqual(up.returncode, 0, up.stderr + up.stdout)
-            self.assertEqual(paths["auth_pub"].read_text(encoding="utf-8"), new_pub_content)
-            self.assertNotIn("LEGACY_V1_VERIFIER", paths["elevate_dst"].read_text(encoding="utf-8"))
-            # Live installed stack passes full verification including bound handshake
-            ok_after = _run_preflight_in_conditional(paths)
-            self.assertEqual(ok_after.returncode, 0, ok_after.stderr + ok_after.stdout)
+            self.assertEqual(os.stat(paths["elevate_dst"]).st_ino, orig_elevate_ino)
+            self.assertEqual(os.stat(paths["cli_dst"]).st_ino, orig_cli_ino)
+            new_rel = (paths["lib_dst"] / "current").resolve()
+            self.assertNotEqual(new_rel, orig_rel)
+            # Old superseded release was pruned ONLY after activation verified
+            self.assertFalse(orig_rel.exists())
+            self.assertEqual(paths["auth_pub"].read_text(encoding="utf-8"), pub_v2_content)
+            self.assertEqual(_run_preflight_in_conditional(paths).returncode, 0)
 
-            # 2. Pre-commit incompatible verifier aborts BEFORE modifying live working stack!
+            # 2. Legacy v1 installation with Strict Mode enabled migrates cleanly to dispatchers + releases
+            #    and restores Strict Mode ONLY after live verification passes!
+            (paths["lib_dst"] / "current").unlink()
+            shutil.rmtree(paths["lib_dst"] / "releases")
+            legacy_core = paths["lib_dst"] / "keyhole_core"
+            legacy_core.mkdir(parents=True)
+            os.chmod(legacy_core, 0o755)
+            _copy_core_tree(legacy_core)
+            paths["elevate_dst"].write_text("#!/usr/bin/python3 -I\n# LEGACY_V1\nimport sys\nsys.exit(2)\n", encoding="utf-8")
+            os.chmod(paths["elevate_dst"], 0o755)
+            paths["cli_dst"].write_text("#!/usr/bin/python3 -I\n# LEGACY_CLI\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+            os.chmod(paths["cli_dst"], 0o755)
+            strict_content = "# strict sudoers test rule\n"
+            paths["sudoers_strict"].write_text(strict_content, encoding="utf-8")
+            os.chmod(paths["sudoers_strict"], 0o440)
+
+            pub_v3 = root / "pub_v3.pub"
+            pub_v3_content = _make_authorized_pub(pub_v3, include_recovery=True)
+            mig = _run_coordinated_upgrade(paths, pub_src=str(pub_v3))
+            self.assertEqual(mig.returncode, 0, mig.stderr + mig.stdout)
+            self.assertTrue((paths["lib_dst"] / "current").is_symlink())
+            self.assertFalse(legacy_core.exists())
+            self.assertEqual(paths["auth_pub"].read_text(encoding="utf-8"), pub_v3_content)
+            self.assertTrue(paths["sudoers_strict"].is_file())
+            self.assertEqual(paths["sudoers_strict"].read_text(encoding="utf-8"), strict_content)
+            self.assertEqual(_run_preflight_in_conditional(paths).returncode, 0)
+
+    def test_verified_rollback_restores_prior_release_and_unverified_rollback_retains_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = _setup_mock_recovery_stack(root)
+            lib_parent = paths["lib_dst"].parent
+
+            prior_rel = (paths["lib_dst"] / "current").resolve()
+            prior_pub = paths["auth_pub"].read_text(encoding="utf-8")
+            pub_next = root / "pub_next.pub"
+            _make_authorized_pub(pub_next, include_recovery=True)
+
+            # 1. Pre-commit incompatible verifier aborts BEFORE touching live pointer or keys!
             bad_src = root / "bad_elevate"
             bad_src.write_text("#!/usr/bin/python3 -I\nimport sys\nsys.exit(2)\n", encoding="utf-8")
             os.chmod(bad_src, 0o755)
-            pub_v3 = root / "pub_v3.pub"
-            _make_authorized_pub(pub_v3, include_recovery=True)
-
-            fail_pre = _run_coordinated_upgrade(paths, pub_src=str(pub_v3), elevate_src=bad_src)
+            fail_pre = _run_coordinated_upgrade(paths, pub_src=str(pub_next), elevate_src=bad_src)
             self.assertNotEqual(fail_pre.returncode, 0)
-            # Working v2 stack + new_pub_content MUST remain untouched!
-            self.assertEqual(paths["auth_pub"].read_text(encoding="utf-8"), new_pub_content)
+            self.assertEqual((paths["lib_dst"] / "current").resolve(), prior_rel)
+            self.assertEqual(paths["auth_pub"].read_text(encoding="utf-8"), prior_pub)
+
+            # 2. Post-activation failure where rollback SUCCEEDS & verifies:
+            #    simulate _verify_live_post_activation failing on the new activation (call 1)
+            #    and passing on the restored prior stack (call 2).
+            fail_once_hook = (
+                '_real_verify_live="$(declare -f _verify_live_post_activation)"\n'
+                'eval "${_real_verify_live/_verify_live_post_activation/_orig_verify_live_post_activation}"\n'
+                '_verify_calls=0\n'
+                '_verify_live_post_activation() {\n'
+                '  _verify_calls=$((_verify_calls + 1))\n'
+                '  if [[ $_verify_calls -eq 1 ]]; then\n'
+                '    echo "Simulated post-activation check failure" >&2\n'
+                '    return 1\n'
+                '  fi\n'
+                '  _orig_verify_live_post_activation\n'
+                '}\n'
+            )
+            res_verified_rb = _run_coordinated_upgrade(
+                paths,
+                pub_src=str(pub_next),
+                extra_bash_before=fail_once_hook,
+            )
+            self.assertNotEqual(res_verified_rb.returncode, 0)
+            self.assertIn("rollback verified", res_verified_rb.stderr.lower())
+            self.assertEqual((paths["lib_dst"] / "current").resolve(), prior_rel)
+            self.assertEqual(paths["auth_pub"].read_text(encoding="utf-8"), prior_pub)
+            # Verified rollback cleaned up temporary backup & failed release
+            self.assertEqual(list(lib_parent.glob(".keyhole-backup-*")), [])
+            self.assertEqual(list((paths["lib_dst"] / "releases").iterdir()), [prior_rel])
             self.assertEqual(_run_preflight_in_conditional(paths).returncode, 0)
 
-            # 3. Post-commit verification failure (visudo rejects during post-commit check) ROLLS BACK
-            #    verifier, recovery CLI/library, AND keys back to the previous working version!
+            # 3. Unverified rollback (visudo fails during both post-activation AND rollback verification):
+            #    MUST NOT delete the backup directory or prior release!
             paths["stub_visudo"].write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
-            fail_post = _run_coordinated_upgrade(paths, pub_src=str(pub_v3))
-            self.assertNotEqual(fail_post.returncode, 0)
-            self.assertIn("rolling back", fail_post.stderr.lower())
-            # Keys MUST be rolled back to new_pub_content (NOT left at pub_v3)!
-            self.assertEqual(paths["auth_pub"].read_text(encoding="utf-8"), new_pub_content)
-            # Restore visudo stub and confirm rolled-back stack still passes full verification!
+            res_unverified_rb = _run_coordinated_upgrade(paths, pub_src=str(pub_next))
+            self.assertNotEqual(res_unverified_rb.returncode, 0)
+            self.assertIn("retaining backup", res_unverified_rb.stderr.lower())
+            # Prior release & backup MUST still exist on disk!
+            retained_backups = list(lib_parent.glob(".keyhole-backup-*"))
+            self.assertEqual(len(retained_backups), 1)
+            self.assertTrue((retained_backups[0] / "authorized.pub").is_file())
+            self.assertTrue(prior_rel.is_dir())
+            self.assertEqual((paths["lib_dst"] / "current").resolve(), prior_rel)
+            self.assertEqual(paths["auth_pub"].read_text(encoding="utf-8"), prior_pub)
+            # Restore visudo stub and confirm prior stack is still fully functional!
             paths["stub_visudo"].write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
             self.assertEqual(_run_preflight_in_conditional(paths).returncode, 0)
-            self.assertNotEqual(old_pub_content, new_pub_content)
 
 
 if __name__ == "__main__":
