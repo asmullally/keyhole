@@ -21,6 +21,11 @@ class AdapterInfo:
     reason: str = ""
     requires_save: bool = False
     window_class: str = ""
+    is_dropin: bool = False
+    trusted: bool = True
+    fingerprint: str = ""
+    source_dir: str = ""
+    commands_summary: str = ""
     detected_saves: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -32,6 +37,11 @@ class AdapterInfo:
             "reason": self.reason,
             "requires_save": self.requires_save,
             "window_class": self.window_class,
+            "is_dropin": self.is_dropin,
+            "trusted": self.trusted,
+            "fingerprint": self.fingerprint,
+            "source_dir": self.source_dir,
+            "commands_summary": self.commands_summary,
             "detected_saves": self.detected_saves,
         }
 

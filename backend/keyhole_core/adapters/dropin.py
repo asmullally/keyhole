@@ -1,7 +1,17 @@
-"""Drop-in external game engine adapters discovered from ~/.config/keyhole/adapters/."""
+"""Drop-in external game engine adapters discovered from ~/.config/keyhole/adapters/.
+
+Security model:
+- Discovered drop-in adapters are treated as untrusted executable extensions by default.
+- Neither `probe_cmd` nor `launch_cmd` is EVER executed until the user explicitly trusts
+  the adapter (`keyhole trust-adapter <id>` or via the Keyhole popup confirmation dialog).
+- Trust is pinned to a SHA-256 fingerprint of `adapter.json` plus any local executables
+  referenced by `probe_cmd` and `launch_cmd`, so modifying an adapter after trusting it
+  automatically revokes trust until re-approved.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -34,6 +44,42 @@ def _resolve_cmd_argv(raw_argv: list[Any], adapter_dir: Path) -> list[str]:
     return resolved
 
 
+def compute_adapter_fingerprint(manifest_path: Path, manifest: dict[str, Any]) -> str:
+    """Compute a SHA-256 fingerprint over adapter.json and its referenced local executables."""
+    h = hashlib.sha256()
+    h.update(b"keyhole-dropin-v1\x00")
+    h.update(manifest_path.read_bytes())
+    adapter_root = manifest_path.parent.resolve()
+
+    seen_files: set[Path] = set()
+    for field_name in ("probe_cmd", "launch_cmd"):
+        raw_cmd = manifest.get(field_name)
+        if not isinstance(raw_cmd, list) or not raw_cmd:
+            continue
+        try:
+            argv = _resolve_cmd_argv(raw_cmd, adapter_root)
+        except ValueError:
+            continue
+        exe = Path(argv[0])
+        if exe.is_absolute() and (adapter_root in exe.parents) and exe.is_file() and not exe.is_symlink():
+            if exe not in seen_files:
+                seen_files.add(exe)
+                h.update(b"\x00file:")
+                h.update(str(exe.relative_to(adapter_root)).encode("utf-8"))
+                h.update(b"\x00")
+                h.update(exe.read_bytes())
+    return h.hexdigest()
+
+
+def _summarize_commands(manifest: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if isinstance(manifest.get("probe_cmd"), list) and manifest["probe_cmd"]:
+        parts.append("probe: " + " ".join(str(x) for x in manifest["probe_cmd"]))
+    if isinstance(manifest.get("launch_cmd"), list) and manifest["launch_cmd"]:
+        parts.append("launch: " + " ".join(str(x) for x in manifest["launch_cmd"]))
+    return " | ".join(parts)
+
+
 def _scan_save_dirs(save_dirs: list[str], extensions: list[str]) -> list[dict[str, str]]:
     exts = {e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions if e}
     found: list[tuple[float, dict[str, str]]] = []
@@ -58,7 +104,7 @@ def _scan_save_dirs(save_dirs: list[str], extensions: list[str]) -> list[dict[st
 
 
 class DropinAdapter(GameAdapter):
-    """Generic GameAdapter driven by an external adapter.json manifest."""
+    """Generic GameAdapter driven by an external adapter.json manifest with explicit trust gating."""
 
     def __init__(self, manifest_path: Path, manifest: dict[str, Any]):
         self.manifest_path = manifest_path
@@ -75,8 +121,31 @@ class DropinAdapter(GameAdapter):
         self.save_extensions = [str(e) for e in manifest.get("save_extensions", []) if e]
         self.probe_cmd = manifest.get("probe_cmd")
         self.launch_cmd = manifest["launch_cmd"]
+        self.fingerprint = compute_adapter_fingerprint(manifest_path, manifest)
+        self.commands_summary = _summarize_commands(manifest)
+
+    def is_trusted(self, cfg: AppConfig) -> bool:
+        return cfg.is_adapter_trusted(self.adapter_id, self.fingerprint)
 
     def probe(self, cfg: AppConfig) -> AdapterInfo:
+        # Never execute untrusted drop-in adapter code or probe commands during status discovery.
+        if not self.is_trusted(cfg):
+            return AdapterInfo(
+                id=self.adapter_id,
+                name=self.display_name,
+                description=self.description,
+                available=False,
+                reason=f"Untrusted drop-in adapter — enable explicitly via 'keyhole trust-adapter {self.adapter_id}' or the Keyhole popup",
+                requires_save=self.requires_save,
+                window_class=self.window_class,
+                is_dropin=True,
+                trusted=False,
+                fingerprint=self.fingerprint,
+                source_dir=str(self.adapter_dir),
+                commands_summary=self.commands_summary,
+                detected_saves=[],
+            )
+
         if isinstance(self.probe_cmd, list) and self.probe_cmd:
             try:
                 argv = _resolve_cmd_argv(self.probe_cmd, self.adapter_dir)
@@ -100,6 +169,11 @@ class DropinAdapter(GameAdapter):
                         reason=proc.stderr.strip() or f"probe_cmd exited with status {proc.returncode}",
                         requires_save=self.requires_save,
                         window_class=self.window_class,
+                        is_dropin=True,
+                        trusted=True,
+                        fingerprint=self.fingerprint,
+                        source_dir=str(self.adapter_dir),
+                        commands_summary=self.commands_summary,
                     )
                 data = json.loads(proc.stdout)
                 saves = data.get("detected_saves") if isinstance(data.get("detected_saves"), list) else []
@@ -116,6 +190,11 @@ class DropinAdapter(GameAdapter):
                     reason=str(data.get("reason", "")),
                     requires_save=self.requires_save,
                     window_class=self.window_class,
+                    is_dropin=True,
+                    trusted=True,
+                    fingerprint=self.fingerprint,
+                    source_dir=str(self.adapter_dir),
+                    commands_summary=self.commands_summary,
                     detected_saves=clean_saves,
                 )
             except Exception as exc:  # noqa: BLE001
@@ -127,10 +206,15 @@ class DropinAdapter(GameAdapter):
                     reason=f"Probe error: {exc}",
                     requires_save=self.requires_save,
                     window_class=self.window_class,
+                    is_dropin=True,
+                    trusted=True,
+                    fingerprint=self.fingerprint,
+                    source_dir=str(self.adapter_dir),
+                    commands_summary=self.commands_summary,
                 )
 
         available = True
-        reason = "Ready (drop-in adapter)"
+        reason = "Ready (trusted drop-in adapter)"
         if self.check_binary and not shutil.which(self.check_binary):
             available = False
             reason = f"Required binary '{self.check_binary}' not found on PATH"
@@ -153,10 +237,21 @@ class DropinAdapter(GameAdapter):
             reason=reason,
             requires_save=self.requires_save,
             window_class=self.window_class,
+            is_dropin=True,
+            trusted=True,
+            fingerprint=self.fingerprint,
+            source_dir=str(self.adapter_dir),
+            commands_summary=self.commands_summary,
             detected_saves=saves,
         )
 
     def launch(self, cfg: AppConfig, *, mode: str) -> RunningGameSession:
+        if not self.is_trusted(cfg):
+            raise PermissionError(
+                f"Drop-in adapter '{self.adapter_id}' is not trusted (or changed on disk). "
+                f"Review its files and run 'keyhole trust-adapter {self.adapter_id}' or trust it in the Keyhole popup."
+            )
+
         save_path = cfg.get_save_path(self.adapter_id)
         replacements = {
             "{mode}": mode,
@@ -210,6 +305,8 @@ def load_dropin_manifest(manifest_path: Path) -> DropinAdapter | None:
         if not isinstance(raw.get("launch_cmd"), list) or not raw["launch_cmd"]:
             return None
         _resolve_cmd_argv(raw["launch_cmd"], manifest_path.parent)
+        if isinstance(raw.get("probe_cmd"), list) and raw["probe_cmd"]:
+            _resolve_cmd_argv(raw["probe_cmd"], manifest_path.parent)
         return DropinAdapter(manifest_path, raw)
     except (OSError, ValueError, TypeError):
         return None

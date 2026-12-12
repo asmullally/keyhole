@@ -22,7 +22,7 @@ BarWidget {
   readonly property string currentUser: Quickshell.env("USER") || Quickshell.env("LOGNAME") || ""
 
   // Session state (avoid QML Item property collisions like `state`, `visible`, `enabled`)
-  property string sessionPhase: "idle" // idle | loading | playing | password | recording | review | recovery | new-folder | confirm-strict | confirm-unencrypt
+  property string sessionPhase: "idle" // idle | loading | playing | password | recording | review | recovery | new-folder | confirm-strict | confirm-unencrypt | confirm-trust-adapter
   property int remainingSeconds: 30
   property int passwordWindowSeconds: 15
   property int recordedStepsCount: 0
@@ -76,6 +76,13 @@ BarWidget {
   property string unencryptSlug: ""
   property string unencryptName: ""
   property string unencryptMountPath: ""
+
+  // Pending drop-in adapter trust target
+  property string trustAdapterId: ""
+  property string trustAdapterName: ""
+  property string trustAdapterDir: ""
+  property string trustAdapterCommands: ""
+  property string trustAdapterFingerprint: ""
 
   readonly property bool isBusy: sessionPhase !== "idle"
   readonly property bool isActiveChallenge: sessionPhase === "loading" || sessionPhase === "playing" || sessionPhase === "password"
@@ -216,10 +223,36 @@ BarWidget {
 
   function confirmUnencryptFolder() {
     if (folderActionProc.running || !root.unencryptSlug) return
-    var slug = root.unencryptSlug
+    const slug = root.unencryptSlug
     root.unencryptSlug = ""
     root.sessionPhase = "idle"
     folderActionProc.command = [root.cliBin, "unencrypt-folder", slug]
+    folderActionProc.running = true
+  }
+
+  function requestTrustAdapter(adapterObj) {
+    if (!adapterObj || !adapterObj.id) return
+    root.popupOpen = false
+    root.trustAdapterId = String(adapterObj.id)
+    root.trustAdapterName = Model.neutralizeMarkup(adapterObj.name || adapterObj.id, 60)
+    root.trustAdapterDir = Model.neutralizeMarkup(adapterObj.source_dir || "", 140)
+    root.trustAdapterCommands = Model.neutralizeMarkup(adapterObj.commands_summary || "", 160)
+    root.trustAdapterFingerprint = Model.neutralizeMarkup(adapterObj.fingerprint || "", 80)
+    root.sessionPhase = "confirm-trust-adapter"
+  }
+
+  function confirmTrustAdapter() {
+    if (folderActionProc.running || !root.trustAdapterId) return
+    const id = root.trustAdapterId
+    root.trustAdapterId = ""
+    root.sessionPhase = "idle"
+    folderActionProc.command = [root.cliBin, "trust-adapter", id]
+    folderActionProc.running = true
+  }
+
+  function revokeAdapterTrust(adapterId) {
+    if (folderActionProc.running || !adapterId) return
+    folderActionProc.command = [root.cliBin, "untrust-adapter", String(adapterId)]
     folderActionProc.running = true
   }
 
@@ -987,6 +1020,37 @@ BarWidget {
         }
       }
 
+      // Drop-in adapter explicit trust / revoke action (never auto-executes untrusted extensions)
+      Rectangle {
+        visible: !!(root.currentAdapterObj && root.currentAdapterObj.is_dropin)
+        width: parent.width
+        height: Style.space(26)
+        radius: Style.cornerRadius
+        color: (root.currentAdapterObj && !root.currentAdapterObj.trusted)
+          ? Util.alpha(Commons.Color.accent, 0.35)
+          : Util.alpha(Commons.Color.popups.text, 0.08)
+        Text {
+          textFormat: Text.PlainText
+          anchors.centerIn: parent
+          text: (root.currentAdapterObj && !root.currentAdapterObj.trusted)
+            ? strings.t("action.trustAdapter")
+            : strings.t("action.revokeAdapterTrust")
+          color: Commons.Color.popups.text
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          font.bold: !!(root.currentAdapterObj && !root.currentAdapterObj.trusted)
+        }
+        MouseArea {
+          anchors.fill: parent
+          cursorShape: Qt.PointingHandCursor
+          onClicked: {
+            if (!root.currentAdapterObj) return
+            if (!root.currentAdapterObj.trusted) root.requestTrustAdapter(root.currentAdapterObj)
+            else root.revokeAdapterTrust(root.currentAdapterObj.id)
+          }
+        }
+      }
+
       // Setting: Save File selector (shown for any adapter requiring a save file)
       Row {
         visible: !!(root.currentAdapterObj && root.currentAdapterObj.requires_save)
@@ -1364,9 +1428,9 @@ BarWidget {
     }
   }
 
-  // ---- Overlay 3: Record Review, Recovery Key, New Folder, Unencrypt & Strict Mode Confirmation (lazy-loaded) ----
+  // ---- Overlay 3: Record Review, Recovery Key, New Folder, Unencrypt, Adapter Trust & Strict Mode Confirmation (lazy-loaded) ----
   Loader {
-    active: root.sessionPhase === "review" || root.sessionPhase === "recovery" || root.sessionPhase === "new-folder" || root.sessionPhase === "confirm-strict" || root.sessionPhase === "confirm-unencrypt"
+    active: root.sessionPhase === "review" || root.sessionPhase === "recovery" || root.sessionPhase === "new-folder" || root.sessionPhase === "confirm-strict" || root.sessionPhase === "confirm-unencrypt" || root.sessionPhase === "confirm-trust-adapter"
     sourceComponent: OverlayWindow {
       id: modalOverlay
       shown: true
@@ -1569,6 +1633,62 @@ BarWidget {
                 color: Util.alpha(Commons.Color.polkit.borderError, 0.78)
                 Text { textFormat: Text.PlainText; anchors.centerIn: parent; text: strings.t("action.confirmUnencrypt"); color: Commons.Color.menu.text; font.family: Style.font.menuFamily; font.pixelSize: Style.font.body; font.bold: true }
                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.confirmUnencryptFolder() }
+              }
+              Rectangle {
+                width: (parent.width - Style.space(8)) * 0.38; height: Style.space(34); radius: Style.cornerRadius
+                color: Util.alpha(Commons.Color.menu.text, 0.1)
+                Text { textFormat: Text.PlainText; anchors.centerIn: parent; text: strings.t("action.cancel"); color: Commons.Color.menu.text; font.family: Style.font.menuFamily; font.pixelSize: Style.font.body }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.sessionPhase = "idle" }
+              }
+            }
+          }
+
+          // ---- View B3: Drop-In Adapter Explicit Trust Confirmation ----
+          Column {
+            visible: root.sessionPhase === "confirm-trust-adapter"
+            width: parent.width
+            spacing: Style.space(8)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("adapter.trustHeading").arg(root.trustAdapterName)
+              color: Commons.Color.accent
+              font.family: Style.font.menuFamily; font.pixelSize: Style.font.subtitle; font.bold: true
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: strings.t("adapter.trustWarning")
+              color: Commons.Color.menu.text
+              opacity: 0.85
+              font.family: Style.font.menuFamily; font.pixelSize: Style.font.bodySmall
+            }
+
+            Rectangle {
+              width: parent.width
+              height: trustMetaCol.implicitHeight + Style.space(12)
+              radius: Style.cornerRadius
+              color: Util.alpha(Commons.Color.menu.text, 0.07)
+              Column {
+                id: trustMetaCol
+                anchors.left: parent.left; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(10); anchors.rightMargin: Style.space(10)
+                spacing: Style.space(4)
+                Text { textFormat: Text.PlainText; width: parent.width; wrapMode: Text.WrapAnywhere; text: "Path: " + root.trustAdapterDir; color: Commons.Color.menu.text; opacity: 0.8; font.family: Style.font.family; font.pixelSize: Style.font.bodySmall }
+                Text { textFormat: Text.PlainText; width: parent.width; wrapMode: Text.WrapAnywhere; text: root.trustAdapterCommands; color: Commons.Color.menu.text; opacity: 0.8; font.family: Style.font.family; font.pixelSize: Style.font.bodySmall }
+                Text { textFormat: Text.PlainText; width: parent.width; wrapMode: Text.WrapAnywhere; text: "SHA-256: " + root.trustAdapterFingerprint; color: Commons.Color.accent; font.family: Style.font.family; font.pixelSize: Style.font.bodySmall }
+              }
+            }
+
+            Row {
+              width: parent.width; spacing: Style.space(8)
+              Rectangle {
+                width: (parent.width - Style.space(8)) * 0.62; height: Style.space(34); radius: Style.cornerRadius
+                color: Util.alpha(Commons.Color.accent, 0.85)
+                Text { textFormat: Text.PlainText; anchors.centerIn: parent; text: strings.t("action.confirmTrustAdapter"); color: Commons.Color.menu.text; font.family: Style.font.menuFamily; font.pixelSize: Style.font.body; font.bold: true }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.confirmTrustAdapter() }
               }
               Rectangle {
                 width: (parent.width - Style.space(8)) * 0.38; height: Style.space(34); radius: Style.cornerRadius

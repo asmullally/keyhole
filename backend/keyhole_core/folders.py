@@ -36,10 +36,42 @@ from .crypto import (
 from .protocol import Milestone, canonicalize_sequence
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
 
 
 def is_gocryptfs_available() -> bool:
     return shutil.which("gocryptfs") is not None and shutil.which("fusermount3") is not None
+
+
+def _unescape_proc_mounts(field: str) -> str:
+    return _OCTAL_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 8)), field)
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _write_durable_json(path: Path, data: dict[str, Any], mode: int = 0o600) -> None:
+    """Atomically write JSON with file + directory fsync so metadata survives crashes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    encoded = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.write(fd, encoded)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(tmp, mode)
+    tmp.replace(path)
+    _fsync_dir(path.parent)
 
 
 def _forbidden_roots() -> set[Path]:
@@ -75,25 +107,57 @@ def validate_folder_mount_path(raw_path: str) -> Path:
         raise ValueError(f"Refusing to lock critical system or home directory: {resolved}")
     if resolved.exists() and not resolved.is_dir():
         raise ValueError(f"Path exists and is not a directory: {resolved}")
-    # Prevent locking a parent of Keyhole's own data directory
     keyhole_data = FOLDERS_DIR.resolve()
     if resolved == keyhole_data or resolved in keyhole_data.parents:
         raise ValueError("Refusing to lock Keyhole's own data directory")
     return resolved
 
 
-def is_path_mounted(mount_path: Path) -> bool:
-    target = str(mount_path.resolve())
+def _read_proc_mounts(proc_mounts_path: Path = Path("/proc/mounts")) -> list[tuple[str, str, str]]:
+    """Return list of (source, target, fstype) tuples from /proc/mounts."""
+    entries: list[tuple[str, str, str]] = []
     try:
-        for line in Path("/proc/mounts").read_text(encoding="utf-8", errors="ignore").splitlines():
+        for line in proc_mounts_path.read_text(encoding="utf-8", errors="ignore").splitlines():
             parts = line.split()
-            if len(parts) >= 2:
-                # /proc/mounts escapes spaces as \040
-                mp = parts[1].replace("\\040", " ")
-                if mp == target:
-                    return True
+            if len(parts) >= 3:
+                entries.append(
+                    (
+                        _unescape_proc_mounts(parts[0]),
+                        _unescape_proc_mounts(parts[1]),
+                        parts[2],
+                    )
+                )
     except OSError:
-        return os.path.ismount(target)
+        pass
+    return entries
+
+
+def is_path_mounted(mount_path: Path, *, proc_mounts_path: Path = Path("/proc/mounts")) -> bool:
+    """Return True if *any* filesystem is mounted at mount_path."""
+    target = str(mount_path.resolve())
+    for _src, mp, _fstype in _read_proc_mounts(proc_mounts_path):
+        if mp == target:
+            return True
+    return False
+
+
+def is_vault_mounted(
+    mount_path: Path,
+    cipher_dir: Path,
+    *,
+    proc_mounts_path: Path = Path("/proc/mounts"),
+) -> bool:
+    """Return True ONLY if mount_path is mounted as a fuse.gocryptfs mount backed by cipher_dir."""
+    target = str(mount_path.resolve())
+    expected_source = str(cipher_dir.resolve())
+    for src, mp, fstype in _read_proc_mounts(proc_mounts_path):
+        if mp == target and fstype == "fuse.gocryptfs":
+            try:
+                if str(Path(src).resolve()) == expected_source:
+                    return True
+            except OSError:
+                if src == expected_source:
+                    return True
     return False
 
 
@@ -176,7 +240,16 @@ def create_folder_vault(
     memory_kb: int = DEFAULT_ARGON2_MEMORY_KB,
     lanes: int = DEFAULT_ARGON2_LANES,
 ) -> CreatedFolderVault:
-    """Create a new gocryptfs folder vault protected by a game keyhole + passphrase."""
+    """Create a gocryptfs folder vault protected by a game keyhole + passphrase.
+
+    Crash & failure safety invariant:
+    - Original plaintext files in `mount_path` are NEVER modified or deleted until
+      (1) all encrypted files are copied into `cipher/` and unmounted cleanly,
+      (2) `vault.enc` (with both primary and recovery wrappers) is durably written + fsynced, and
+      (3) `vault.enc` is read back from disk and verified decryptable with BOTH keys.
+    - If any failure occurs BEFORE commit, originals remain untouched and incomplete `folder_root` is cleaned up.
+    - Once committed, `folder_root` is NEVER deleted on any error path, guaranteeing a recoverable copy always exists.
+    """
     if not is_gocryptfs_available():
         raise RuntimeError("gocryptfs and fusermount3 are required (install with: omarchy pkg add gocryptfs)")
     if not milestones:
@@ -191,7 +264,6 @@ def create_folder_vault(
     folders_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(folders_dir, 0o700)
 
-    # Reject duplicate mount_path across existing folder vaults
     for existing in list_folder_vaults(folders_dir):
         if Path(existing["mount_path"]).resolve() == mount_path:
             raise ValueError(f"Folder is already managed by Keyhole ({existing['name']})")
@@ -202,26 +274,30 @@ def create_folder_vault(
     cipher_dir = folder_root / "cipher"
     vault_path = folder_root / "vault.enc"
 
-    master_pass = secrets.token_urlsafe(32)  # 256-bit random gocryptfs key
+    master_pass = secrets.token_urlsafe(32)
     recovery_seed = secrets.token_bytes(32)
+    recovery_key_formatted = format_recovery_key(recovery_seed)
     canonical = canonicalize_sequence(milestones)
 
     migrated = 0
+    existing_entries: list[Path] = []
+    vault_committed = False
+
     folder_root.mkdir(parents=True, exist_ok=True)
     os.chmod(folder_root, 0o700)
 
     try:
+        # Phase 1: Initialize cipher dir and copy any existing files WITHOUT touching originals.
         _run_gocryptfs_init(cipher_dir, master_pass)
 
-        # If the target directory already exists with files, migrate them safely into cipher/.
         if mount_path.exists():
-            entries = list(mount_path.iterdir())
-            if entries:
+            existing_entries = list(mount_path.iterdir())
+            if existing_entries:
                 stage_mnt = Path(tempfile.mkdtemp(prefix="keyhole-init-", dir=str(runtime_dir())))
                 try:
                     _run_gocryptfs_mount(cipher_dir, stage_mnt, master_pass)
                     try:
-                        for item in entries:
+                        for item in existing_entries:
                             dst = stage_mnt / item.name
                             if item.is_dir() and not item.is_symlink():
                                 shutil.copytree(item, dst, symlinks=True)
@@ -232,17 +308,11 @@ def create_folder_vault(
                         _run_fusermount_unmount(stage_mnt)
                 finally:
                     shutil.rmtree(stage_mnt, ignore_errors=True)
-
-                # Encrypted copy succeeded and unmounted cleanly; now clear plaintext entries.
-                for item in entries:
-                    if item.is_dir() and not item.is_symlink():
-                        shutil.rmtree(item)
-                    else:
-                        item.unlink()
         else:
             mount_path.mkdir(parents=True, exist_ok=True)
             os.chmod(mount_path, 0o700)
 
+        # Phase 2: Durably commit vault.enc (both primary and recovery wrappers) + fsync.
         vault_doc = encrypt_secret_vault(
             kind="folder",
             secret_payload={"gocryptfs_pass": master_pass},
@@ -262,20 +332,49 @@ def create_folder_vault(
             memory_kb=memory_kb,
             lanes=lanes,
         )
-        tmp = vault_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(vault_doc, indent=2) + "\n", encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        tmp.replace(vault_path)
+        _write_durable_json(vault_path, vault_doc, mode=0o600)
+        _fsync_dir(cipher_dir)
+
+        # Phase 3: Re-read from disk and verify BOTH primary and recovery decryption succeed.
+        disk_doc = json.loads(vault_path.read_text(encoding="utf-8"))
+        check_primary = decrypt_secret_vault(disk_doc, canonical_sequence=canonical, passphrase=passphrase)
+        check_recovery = decrypt_secret_vault_with_recovery(disk_doc, recovery_key_formatted)
+        if check_primary.get("gocryptfs_pass") != master_pass or check_recovery.get("gocryptfs_pass") != master_pass:
+            raise RuntimeError("Vault durability self-check failed")
+
+        # Point of no-delete: encrypted backing copy + verified recovery metadata are durably committed.
+        vault_committed = True
     except Exception:
-        shutil.rmtree(folder_root, ignore_errors=True)
+        if not vault_committed:
+            # Originals were never modified; safe to clean up uncommitted vault directory.
+            shutil.rmtree(folder_root, ignore_errors=True)
         raise
+
+    # Phase 4: Only AFTER durable commit & verification, remove plaintext originals from mount_path.
+    # On any error here, folder_root is intentionally RETAINED so the user's files remain recoverable.
+    if existing_entries:
+        cleanup_errors: list[str] = []
+        for item in existing_entries:
+            try:
+                if item.is_dir() and not item.is_symlink():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
+            except OSError as exc:
+                cleanup_errors.append(f"{item.name}: {exc}")
+        if cleanup_errors:
+            raise RuntimeError(
+                "Encrypted vault and recovery metadata were safely committed, "
+                "but some original plaintext entries could not be removed "
+                f"(your encrypted vault was preserved): {'; '.join(cleanup_errors)}"
+            )
 
     return CreatedFolderVault(
         slug=slug,
         name=display_name,
         mount_path=mount_path,
         vault_path=vault_path,
-        recovery_key_formatted=format_recovery_key(recovery_seed),
+        recovery_key_formatted=recovery_key_formatted,
         step_count=len(milestones),
         migrated_items=migrated,
         paranoid_mode=paranoid_mode,
@@ -304,7 +403,8 @@ def list_folder_vaults(folders_dir: Path = FOLDERS_DIR) -> list[dict[str, Any]]:
         if not entry.is_dir() or entry.is_symlink():
             continue
         vpath = entry / "vault.enc"
-        if not vpath.is_file():
+        cipher_dir = entry / "cipher"
+        if not vpath.is_file() or not cipher_dir.is_dir():
             continue
         try:
             doc = json.loads(vpath.read_text(encoding="utf-8"))
@@ -317,7 +417,7 @@ def list_folder_vaults(folders_dir: Path = FOLDERS_DIR) -> list[dict[str, Any]]:
                     "adapter": str(doc.get("adapter", "")),
                     "save_path": str(doc.get("save_path", "")),
                     "paranoid_mode": bool(doc.get("paranoid_mode", False)),
-                    "unlocked": is_path_mounted(mp),
+                    "unlocked": is_vault_mounted(mp, cipher_dir),
                 }
             )
         except (OSError, ValueError):
@@ -347,8 +447,10 @@ def unlock_and_mount_folder(
     if not master_pass:
         return False, "Corrupted folder master key", None
 
-    if is_path_mounted(mount_path):
+    if is_vault_mounted(mount_path, cipher_dir):
         return True, f"Folder '{doc.get('name', slug)}' is already unlocked", mount_path
+    if is_path_mounted(mount_path):
+        return False, f"Refusing to mount: another filesystem is already mounted at {mount_path}", None
 
     _run_gocryptfs_mount(cipher_dir, mount_path, master_pass)
     return True, f"Unlocked {doc.get('name', slug)} at {mount_path}", mount_path
@@ -366,15 +468,20 @@ def recover_and_mount_folder(
     master_pass = str(payload.get("gocryptfs_pass", ""))
     if not master_pass:
         raise ValueError("Corrupted folder master key")
-    if not is_path_mounted(mount_path):
-        _run_gocryptfs_mount(cipher_dir, mount_path, master_pass)
+    if is_vault_mounted(mount_path, cipher_dir):
+        return mount_path
+    if is_path_mounted(mount_path):
+        raise RuntimeError(f"Refusing to mount: another filesystem is already mounted at {mount_path}")
+    _run_gocryptfs_mount(cipher_dir, mount_path, master_pass)
     return mount_path
 
 
 def lock_folder(slug: str, folders_dir: Path = FOLDERS_DIR) -> tuple[bool, str]:
-    doc, _cipher_dir = load_folder_vault(slug, folders_dir)
+    doc, cipher_dir = load_folder_vault(slug, folders_dir)
     mount_path = Path(str(doc["mount_path"]))
-    if not is_path_mounted(mount_path):
+    if not is_vault_mounted(mount_path, cipher_dir):
+        if is_path_mounted(mount_path):
+            raise RuntimeError(f"Refusing to unmount {mount_path}: active mount does not belong to vault '{slug}'")
         return True, f"Folder '{doc.get('name', slug)}' is already locked"
     _run_fusermount_unmount(mount_path)
     return True, f"Locked {doc.get('name', slug)}"
@@ -384,16 +491,21 @@ def unencrypt_folder(slug: str, folders_dir: Path = FOLDERS_DIR) -> tuple[bool, 
     """Permanently restore an UNLOCKED folder to normal plaintext and delete its Keyhole vault.
 
     Safety:
-    - Requires the folder to be mounted (unlocked) first.
+    - Verifies via /proc/mounts that `mount_path` is specifically a `fuse.gocryptfs` mount
+      backed by THIS vault's `cipher/` directory (refuses foreign mounts).
     - Stages a full copy on the same filesystem BEFORE unmounting.
-    - If unmount fails (e.g. folder busy), cleans up staging and leaves the vault untouched.
+    - If unmount fails (e.g. folder busy), cleans up staging and leaves the vault intact.
     - Deletes ~/.local/share/keyhole/folders/<slug> ONLY after plaintext files are restored.
     """
-    doc, _cipher_dir = load_folder_vault(slug, folders_dir)
+    doc, cipher_dir = load_folder_vault(slug, folders_dir)
     mount_path = Path(str(doc["mount_path"]))
     display_name = str(doc.get("name") or slug)
 
-    if not is_path_mounted(mount_path):
+    if not is_vault_mounted(mount_path, cipher_dir):
+        if is_path_mounted(mount_path):
+            raise RuntimeError(
+                f"Refusing to unencrypt '{display_name}': the mount at {mount_path} is not backed by this vault's encrypted store."
+            )
         raise RuntimeError(f"Unlock '{display_name}' first before permanently unencrypting it.")
 
     staging = Path(
@@ -411,18 +523,18 @@ def unencrypt_folder(slug: str, folders_dir: Path = FOLDERS_DIR) -> tuple[bool, 
                 shutil.copy2(item, dst, follow_symlinks=False)
             restored += 1
 
-        # Unmount FUSE; if busy, except block cleans up staging while leaving vault intact.
+        # Re-verify mount identity right before unmounting, then unmount FUSE.
+        if not is_vault_mounted(mount_path, cipher_dir):
+            raise RuntimeError(f"Mount identity changed for '{display_name}' before unmount; aborting safely.")
         _run_fusermount_unmount(mount_path)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
 
-    # Move staged plaintext items back into the now-unmounted original folder.
     for item in staging.iterdir():
         shutil.move(str(item), str(mount_path / item.name))
     shutil.rmtree(staging, ignore_errors=True)
 
-    # Finally remove the encrypted backing store and vault metadata.
     shutil.rmtree(folders_dir / slug)
     return True, f"Unencrypted '{display_name}' ({restored} item{'s' if restored != 1 else ''} restored to plaintext)"
 

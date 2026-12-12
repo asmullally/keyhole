@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import time
@@ -44,6 +45,7 @@ class AppConfig:
     openmw_data_dir: str = ""
     openmw_save_path: str = ""
     adapter_saves: dict[str, str] = field(default_factory=dict)
+    trusted_adapters: dict[str, str] = field(default_factory=dict)
     openmw_binary: str = "openmw"
     window_width: int = 1280
     window_height: int = 800
@@ -62,6 +64,18 @@ class AppConfig:
         if adapter_id == "openmw":
             self.openmw_save_path = path
 
+    def is_adapter_trusted(self, adapter_id: str, fingerprint: str) -> bool:
+        expected = self.trusted_adapters.get(adapter_id)
+        if not expected or not fingerprint:
+            return False
+        return hmac.compare_digest(str(expected), str(fingerprint))
+
+    def trust_adapter(self, adapter_id: str, fingerprint: str) -> None:
+        self.trusted_adapters[adapter_id] = str(fingerprint)
+
+    def untrust_adapter(self, adapter_id: str) -> None:
+        self.trusted_adapters.pop(adapter_id, None)
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -71,6 +85,10 @@ class AppConfig:
         cfg = cls(**known)
         if not isinstance(cfg.adapter_saves, dict):
             cfg.adapter_saves = {}
+        if not isinstance(cfg.trusted_adapters, dict):
+            cfg.trusted_adapters = {}
+        else:
+            cfg.trusted_adapters = {str(k): str(v) for k, v in cfg.trusted_adapters.items() if k and v}
         if cfg.openmw_save_path and "openmw" not in cfg.adapter_saves:
             cfg.adapter_saves["openmw"] = cfg.openmw_save_path
         if not cfg.openmw_data_dir:

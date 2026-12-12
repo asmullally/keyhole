@@ -118,16 +118,18 @@ Keyhole does not ship any copyrighted game assets — you bring your own legally
 - **Userspace by default:** Installing the plugin and using **Encrypted Folders** never requests root privileges and never modifies `/etc/`.
 - **Optional root elevation (`setup-privilege.sh`):** Only when you explicitly click **Authorize Keys for Root** or toggle **Strict Sudo Mode** does `pkexec` install:
   - `/usr/local/bin/keyhole-elevate` (auditable `python3 -I` Ed25519 challenge-response verifier, root-owned `0755`)
+  - `/usr/local/bin/keyhole` + `/usr/local/lib/keyhole/` (root-owned `python3 -I` recovery CLI & library, independent of user checkouts)
   - `/etc/keyhole/authorized.pub` (your primary + recovery Ed25519 public keys, root-owned `0644`)
   - `/etc/sudoers.d/50-keyhole` (`visudo`-validated rule permitting `NOPASSWD` only for `/usr/local/bin/keyhole-elevate`)
-  - `/etc/sudoers.d/99-keyhole-strict` (only if you opt into **Strict Sudo Mode**, disabling normal password `sudo` for your user; always test `keyhole recover` first!)
+  - `/etc/sudoers.d/99-keyhole-strict` (only if you opt into **Strict Sudo Mode**, after verifying the root-owned recovery CLI, keys, and base sudoers rule are intact; always test `/usr/local/bin/keyhole recover` first!)
+- **Drop-in adapter trust:** Discovered drop-in adapters under `~/.config/keyhole/adapters/` are never executed (neither `probe_cmd` nor `launch_cmd`) until you explicitly trust their SHA-256 fingerprint via `keyhole trust-adapter <id>` or the Keyhole popup confirmation modal. Modifying an adapter on disk automatically revokes trust until re-approved.
 - **Emergency Recovery:**
   - Root shell (works even in a raw TTY): `keyhole recover`
   - Encrypted folder: `keyhole recover-folder <slug>`
 
 ## Adding Custom Game Engine Adapters (Drop-In)
 
-Place any custom engine adapter in `~/.config/keyhole/adapters/<game>/` (see [examples/dropin-template/](examples/dropin-template/)):
+Place any custom engine adapter in `~/.config/keyhole/adapters/<game>/` (see [examples/dropin-template/](examples/dropin-template/)), then explicitly trust it via `keyhole trust-adapter <id>` (or select it in the Keyhole popup and click **Trust Drop-In Adapter**):
 
 ```json
 {

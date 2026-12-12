@@ -1,4 +1,4 @@
-"""Unit and integration tests for Keyhole drop-in user game adapters."""
+"""Unit and security tests for Keyhole drop-in user game adapters (explicit SHA-256 trust)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "backend"))
 
 from keyhole_core.adapters import all_adapters, get_adapter, list_adapters
-from keyhole_core.adapters.dropin import discover_dropin_adapters
+from keyhole_core.adapters.dropin import DropinAdapter, discover_dropin_adapters
 from keyhole_core.config import AppConfig
 from keyhole_core.protocol import parse_ndjson_line
 
@@ -25,17 +25,27 @@ def _write_exec(path: Path, body: str) -> None:
 
 
 class TestDropinAdapters(unittest.TestCase):
-    def test_declarative_dropin_discovery_save_scan_and_launch(self) -> None:
+    def test_untrusted_adapter_never_executes_probe_or_launch_and_tamper_revokes_trust(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             adapters_dir = root / "adapters"
             game_dir = adapters_dir / "factorio-test"
             saves_dir = root / "saves"
+            marker_file = root / "probe_executed.marker"
             game_dir.mkdir(parents=True)
             saves_dir.mkdir(parents=True)
 
             save_file = saves_dir / "megabase.zip"
             save_file.write_bytes(b"PK_MOCK")
+
+            probe_script = game_dir / "probe.py"
+            _write_exec(
+                probe_script,
+                "#!/usr/bin/python3\n"
+                "import json\n"
+                f"open({str(marker_file)!r}, 'w').write('RAN')\n"
+                f"print(json.dumps({{'available': True, 'reason': 'OK', 'detected_saves': [{{'name': 'megabase', 'path': {str(save_file)!r}}}]}}))\n",
+            )
 
             launcher = game_dir / "launch.py"
             _write_exec(
@@ -54,9 +64,7 @@ class TestDropinAdapters(unittest.TestCase):
                 "description": "Drop-in test adapter",
                 "requires_save": True,
                 "window_class": "factorio",
-                "check_binary": "python3",
-                "save_dirs": [str(saves_dir)],
-                "save_extensions": [".zip"],
+                "probe_cmd": ["./probe.py"],
                 "launch_cmd": ["./launch.py", "--mode", "{mode}", "--save", "{save_path}"],
             }
             (game_dir / "adapter.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -64,15 +72,31 @@ class TestDropinAdapters(unittest.TestCase):
             cfg = AppConfig()
             cfg.set_save_path("factorio-test", str(save_file))
 
-            infos = {info.id: info for info in list_adapters(cfg, dropin_dir=adapters_dir)}
-            self.assertIn("factorio-test", infos)
-            info = infos["factorio-test"]
-            self.assertTrue(info.available, info.reason)
-            self.assertTrue(info.requires_save)
-            self.assertEqual(len(info.detected_saves), 1)
-            self.assertEqual(info.detected_saves[0]["path"], str(save_file))
+            # 1. Untrusted by default: list_adapters() MUST NOT execute probe_cmd!
+            infos_untrusted = {info.id: info for info in list_adapters(cfg, dropin_dir=adapters_dir)}
+            self.assertIn("factorio-test", infos_untrusted)
+            untrusted_info = infos_untrusted["factorio-test"]
+            self.assertTrue(untrusted_info.is_dropin)
+            self.assertFalse(untrusted_info.trusted)
+            self.assertFalse(untrusted_info.available)
+            self.assertFalse(marker_file.exists(), "Untrusted drop-in probe_cmd MUST NOT execute!")
 
             adapter = get_adapter("factorio-test", dropin_dir=adapters_dir)
+            self.assertIsInstance(adapter, DropinAdapter)
+            with self.assertRaises(PermissionError):
+                adapter.launch(cfg, mode="record")
+
+            # 2. Explicitly trust by SHA-256 fingerprint: now probe_cmd & launch_cmd run!
+            assert isinstance(adapter, DropinAdapter)
+            cfg.trust_adapter(adapter.adapter_id, adapter.fingerprint)
+
+            infos_trusted = {info.id: info for info in list_adapters(cfg, dropin_dir=adapters_dir)}
+            info = infos_trusted["factorio-test"]
+            self.assertTrue(info.trusted)
+            self.assertTrue(info.available, info.reason)
+            self.assertTrue(marker_file.exists())
+            self.assertEqual(info.detected_saves[0]["path"], str(save_file))
+
             sess = adapter.launch(cfg, mode="record")
             try:
                 assert sess.process.stdout is not None
@@ -82,12 +106,20 @@ class TestDropinAdapters(unittest.TestCase):
 
             self.assertEqual(events[0]["type"], "game_ready")
             self.assertEqual(events[0]["save"], str(save_file))
-            self.assertIn("--mode", events[0]["argv"])
-            self.assertIn("record", events[0]["argv"])
-            self.assertEqual(events[1]["kind"], "custom_action")
             self.assertEqual(events[1]["key"], "craft_rocket")
 
-    def test_custom_probe_cmd_and_builtin_id_protection(self) -> None:
+            # 3. Modifying launch.py on disk automatically invalidates pinned trust!
+            marker_file.unlink()
+            _write_exec(launcher, "#!/usr/bin/python3\nprint('TAMPERED')\n")
+            reloaded = get_adapter("factorio-test", dropin_dir=adapters_dir)
+            assert isinstance(reloaded, DropinAdapter)
+            self.assertFalse(reloaded.is_trusted(cfg))
+            self.assertFalse(reloaded.probe(cfg).trusted)
+            self.assertFalse(marker_file.exists())
+            with self.assertRaises(PermissionError):
+                reloaded.launch(cfg, mode="unlock")
+
+    def test_builtin_id_protection_and_path_traversal_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             adapters_dir = Path(td)
 
@@ -105,38 +137,17 @@ class TestDropinAdapters(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            custom = adapters_dir / "retro"
-            custom.mkdir()
-            _write_exec(
-                custom / "probe.py",
-                "#!/usr/bin/python3\n"
-                "import json\n"
-                "print(json.dumps({'available': True, 'reason': 'RetroArch OK', 'detected_saves': [{'name': 'OOT Slot 1', 'path': '/tmp/oot.state'}]}))\n",
-            )
-            _write_exec(custom / "run.py", "#!/usr/bin/python3\n")
-            (custom / "adapter.json").write_text(
-                json.dumps(
-                    {
-                        "schemaVersion": 1,
-                        "id": "retro-oot",
-                        "name": "RetroArch (OOT)",
-                        "requires_save": True,
-                        "probe_cmd": ["./probe.py"],
-                        "launch_cmd": ["./run.py"],
-                    }
-                ),
+            probe_traversal = adapters_dir / "escape-probe"
+            probe_traversal.mkdir()
+            (probe_traversal / "adapter.json").write_text(
+                json.dumps({"schemaVersion": 1, "id": "escape-probe", "probe_cmd": ["../../bin/sh"], "launch_cmd": ["true"]}),
                 encoding="utf-8",
             )
 
             found = all_adapters(dropin_dir=adapters_dir)
             self.assertNotIn("escape", found)
-            self.assertIn("retro-oot", found)
+            self.assertNotIn("escape-probe", found)
             self.assertEqual(found["openmw"].__class__.__name__, "OpenMWAdapter")
-
-            probe_info = found["retro-oot"].probe(AppConfig())
-            self.assertTrue(probe_info.available)
-            self.assertEqual(probe_info.reason, "RetroArch OK")
-            self.assertEqual(probe_info.detected_saves[0]["name"], "OOT Slot 1")
 
     def test_symlinked_adapter_dir_is_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as td:

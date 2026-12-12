@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .adapters import get_adapter, list_adapters
+from .adapters.dropin import DropinAdapter
 from .adapters.openmw import parse_openmw_log_line
 from .config import (
     VAULT_PATH,
@@ -586,6 +587,41 @@ def cmd_lock_all(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_trust_adapter(args: argparse.Namespace) -> int:
+    ensure_dirs()
+    cfg = load_config()
+    try:
+        adapter = get_adapter(args.adapter_id)
+    except KeyError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    if not isinstance(adapter, DropinAdapter):
+        print(json.dumps({"ok": True, "id": adapter.adapter_id, "message": "Built-in adapter is already trusted"}))
+        return 0
+    cfg.trust_adapter(adapter.adapter_id, adapter.fingerprint)
+    save_config(cfg)
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "id": adapter.adapter_id,
+                "fingerprint": adapter.fingerprint,
+                "message": f"Trusted drop-in adapter '{adapter.display_name}'",
+            }
+        )
+    )
+    return 0
+
+
+def cmd_untrust_adapter(args: argparse.Namespace) -> int:
+    ensure_dirs()
+    cfg = load_config()
+    cfg.untrust_adapter(args.adapter_id)
+    save_config(cfg)
+    print(json.dumps({"ok": True, "id": args.adapter_id, "message": f"Revoked trust for '{args.adapter_id}'"}))
+    return 0
+
+
 def cmd_recover(_args: argparse.Namespace) -> int:
     """Raw-TTY emergency root recovery using the offline Base32 Recovery Key."""
     print("Keyhole — Emergency TTY Root Recovery")
@@ -663,6 +699,12 @@ def build_parser() -> argparse.ArgumentParser:
     uf_p = sub.add_parser("unencrypt-folder", help="Permanently restore an unlocked folder to plaintext and delete its vault")
     uf_p.add_argument("slug")
 
+    ta_p = sub.add_parser("trust-adapter", help="Explicitly trust a discovered drop-in adapter by SHA-256 fingerprint")
+    ta_p.add_argument("adapter_id")
+
+    uta_p = sub.add_parser("untrust-adapter", help="Revoke trust for a drop-in adapter")
+    uta_p.add_argument("adapter_id")
+
     sub.add_parser("lock-all", help="Unmount and seal all currently unlocked folders")
     sub.add_parser("recover", help="Emergency TTY root recovery using offline Base32 recovery key")
 
@@ -683,6 +725,8 @@ def main(argv: list[str] | None = None) -> int:
         "unlock-session": cmd_unlock_session,
         "lock-folder": cmd_lock_folder,
         "unencrypt-folder": cmd_unencrypt_folder,
+        "trust-adapter": cmd_trust_adapter,
+        "untrust-adapter": cmd_untrust_adapter,
         "lock-all": cmd_lock_all,
         "recover": cmd_recover,
         "recover-folder": cmd_recover_folder,
