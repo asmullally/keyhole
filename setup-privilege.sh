@@ -8,7 +8,7 @@
 set -euo pipefail
 umask 022
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 ELEVATE_SRC="$REPO_DIR/backend/keyhole-elevate"
 CORE_SRC="$REPO_DIR/backend/keyhole_core"
 PRIV_OPS_SRC="$REPO_DIR/backend/keyhole_core/priv_ops.py"
@@ -309,14 +309,13 @@ resolve_user_vault_path() {
 }
 
 _resolve_vault_owner_ids() {
-  local target_user="${1:-}"
+  local target_user="${1:-}" uid gid
   if [[ $(id -u) -eq 0 ]]; then
-    [[ -n $target_user ]] || { echo "User vault operation requires a non-root --user" >&2; return 1; }
-    validate_username "$target_user" || return 1
-    local uid gid
-    uid=$(id -u "$target_user") || return 1
-    gid=$(id -g "$target_user") || return 1
-    [[ $uid -gt 0 ]] || { echo "Refusing user vault operation for root user '$target_user'" >&2; return 1; }
+    if [[ -z $target_user ]]; then echo "User vault operation requires a non-root --user" >&2; return 1; fi
+    if ! validate_username "$target_user"; then return 1; fi
+    if ! uid=$(id -u "$target_user"); then return 1; fi
+    if ! gid=$(id -g "$target_user"); then return 1; fi
+    if [[ $uid -le 0 ]]; then echo "Refusing user vault operation for root user '$target_user'" >&2; return 1; fi
     printf '%s %s\n' "$uid" "$gid"
   else
     printf '%s %s\n' "$(id -u)" "$(id -g)"
@@ -378,41 +377,41 @@ verify_stack_handshake() {
 
 # Resolve and validate the active release tree under $LIB_DST/current (or legacy $LIB_DST/keyhole_core).
 resolve_and_verify_active_lib_dir() {
-  assert_root_owned_safe "$LIB_DST" d || return 1
+  local active_dir="" expected_uid link_uid rel_real releases_real entry scan_root
+  if ! assert_root_owned_safe "$LIB_DST" d; then return 1; fi
 
-  local active_dir=""
   if [[ -L "$LIB_DST/current" ]]; then
-    assert_root_owned_safe "$LIB_DST/releases" d || return 1
-    local expected_uid link_uid
+    if ! assert_root_owned_safe "$LIB_DST/releases" d; then return 1; fi
     expected_uid="$(_expected_owner_uid)"
-    link_uid=$(stat -c '%u' "$LIB_DST/current") || { echo "Recovery check failed: cannot stat $LIB_DST/current" >&2; return 1; }
-    [[ $link_uid =~ ^[0-9]+$ && $link_uid -eq $expected_uid ]] || {
+    if ! link_uid=$(stat -c '%u' "$LIB_DST/current"); then
+      echo "Recovery check failed: cannot stat $LIB_DST/current" >&2
+      return 1
+    fi
+    if [[ ! $link_uid =~ ^[0-9]+$ || $link_uid -ne $expected_uid ]]; then
       echo "Recovery check failed: $LIB_DST/current is not owned by uid $expected_uid" >&2
       return 1
-    }
-    local rel_real releases_real
-    rel_real="$(readlink -f "$LIB_DST/current")" || return 1
-    releases_real="$(readlink -f "$LIB_DST/releases")" || return 1
-    [[ -n $rel_real && "$(dirname "$rel_real")" == "$releases_real" ]] || {
+    fi
+    if ! rel_real="$(readlink -f "$LIB_DST/current")"; then return 1; fi
+    if ! releases_real="$(readlink -f "$LIB_DST/releases")"; then return 1; fi
+    if [[ -z $rel_real || "$(dirname "$rel_real")" != "$releases_real" ]]; then
       echo "Recovery check failed: active release escapes $LIB_DST/releases" >&2
       return 1
-    }
-    assert_root_owned_safe "$rel_real" d || return 1
-    assert_root_owned_safe "$rel_real/keyhole-elevate" f || return 1
+    fi
+    if ! assert_root_owned_safe "$rel_real" d; then return 1; fi
+    if ! assert_root_owned_safe "$rel_real/keyhole-elevate" f; then return 1; fi
     active_dir="$rel_real"
   else
     active_dir="$LIB_DST"
   fi
 
-  assert_root_owned_safe "$active_dir/keyhole_core" d || return 1
-  assert_root_owned_safe "$active_dir/keyhole_core/cli.py" f || return 1
+  if ! assert_root_owned_safe "$active_dir/keyhole_core" d; then return 1; fi
+  if ! assert_root_owned_safe "$active_dir/keyhole_core/cli.py" f; then return 1; fi
 
-  local entry
-  local scan_root="$active_dir/keyhole_core"
+  scan_root="$active_dir/keyhole_core"
   if [[ -L "$LIB_DST/current" ]]; then
     scan_root="$active_dir"
   fi
-  while IFS= read -r -d '' entry; do
+  if ! while IFS= read -r -d '' entry; do
     if [[ -L $entry ]]; then
       echo "Recovery check failed: unexpected symlink inside $active_dir: $entry" >&2
       return 1
@@ -424,7 +423,9 @@ resolve_and_verify_active_lib_dir() {
       echo "Recovery check failed: unexpected entry inside $active_dir: $entry" >&2
       return 1
     fi
-  done < <(find "$scan_root" -mindepth 1 -print0) || return 1
+  done < <(find "$scan_root" -mindepth 1 -print0); then
+    return 1
+  fi
 
   ACTIVE_LIB_DIR="$active_dir"
   return 0
@@ -433,23 +434,21 @@ resolve_and_verify_active_lib_dir() {
 verify_recovery_available() {
   local target_user="${1:-${TARGET_USER:-}}"
   local require_vault_match="${2:-0}"
+  local ACTIVE_LIB_DIR="" vault_file=""
 
-  assert_root_owned_safe "$ELEVATE_DST" f || return 1
-  assert_root_owned_safe "$CLI_DST" f || return 1
-  local ACTIVE_LIB_DIR=""
-  resolve_and_verify_active_lib_dir || return 1
-  assert_root_owned_safe "$ETC_DIR" d || return 1
-  assert_root_owned_safe "$AUTH_PUB_DST" f || return 1
-  assert_root_owned_safe "$SUDOERS_BASE" f || return 1
-
-  validate_authorized_pub_file "$AUTH_PUB_DST" || return 1
+  if ! assert_root_owned_safe "$ELEVATE_DST" f; then return 1; fi
+  if ! assert_root_owned_safe "$CLI_DST" f; then return 1; fi
+  if ! resolve_and_verify_active_lib_dir; then return 1; fi
+  if ! assert_root_owned_safe "$ETC_DIR" d; then return 1; fi
+  if ! assert_root_owned_safe "$AUTH_PUB_DST" f; then return 1; fi
+  if ! assert_root_owned_safe "$SUDOERS_BASE" f; then return 1; fi
+  if ! validate_authorized_pub_file "$AUTH_PUB_DST"; then return 1; fi
 
   # Confirm installed keys actually match the user's current recovery vault (not just syntax!).
-  local vault_file=""
-  vault_file="$(resolve_user_vault_path "$target_user")" || {
+  if ! vault_file="$(resolve_user_vault_path "$target_user")"; then
     echo "Recovery check failed: cannot resolve recovery vault path for user '$target_user'" >&2
     return 1
-  }
+  fi
   if [[ -n $vault_file ]]; then
     if [[ -f $vault_file || $require_vault_match -eq 1 || -f $SUDOERS_STRICT ]]; then
       validate_vault_matches_authorized_pub "$AUTH_PUB_DST" "$vault_file" "$target_user" || return 1
@@ -494,15 +493,15 @@ _atomic_switch_current() {
 _verify_live_post_activation() {
   local target_user="${1:-${TARGET_USER:-}}"
   local require_vault_match="${2:-0}"
+  local ACTIVE_LIB_DIR=""
 
   if [[ -f $AUTH_PUB_DST && -f $SUDOERS_BASE ]]; then
     verify_recovery_available "$target_user" "$require_vault_match" || return 1
     return 0
   fi
-  assert_root_owned_safe "$ELEVATE_DST" f || return 1
-  assert_root_owned_safe "$CLI_DST" f || return 1
-  local ACTIVE_LIB_DIR=""
-  resolve_and_verify_active_lib_dir || return 1
+  if ! assert_root_owned_safe "$ELEVATE_DST" f; then return 1; fi
+  if ! assert_root_owned_safe "$CLI_DST" f; then return 1; fi
+  if ! resolve_and_verify_active_lib_dir; then return 1; fi
   if [[ -f $SUDOERS_BASE ]]; then
     assert_root_owned_safe "$SUDOERS_BASE" f || return 1
     visudo -cf "$SUDOERS_BASE" >/dev/null || return 1
@@ -542,12 +541,12 @@ coordinated_upgrade_stack() {
     [[ -n $vault_dst ]] || { echo "Rotating a pending vault requires --user or --vault" >&2; return 1; }
     [[ -f $pending_vault && ! -L $pending_vault ]] || { echo "Invalid pending vault: $pending_vault" >&2; return 1; }
     local pending_dir dst_dir
-    pending_dir="$(readlink -f "$(dirname "$pending_vault")")" || return 1
-    dst_dir="$(readlink -f "$(dirname "$vault_dst")")" || return 1
-    [[ $pending_dir == "$dst_dir" ]] || {
+    if ! pending_dir="$(readlink -f "$(dirname "$pending_vault")")"; then return 1; fi
+    if ! dst_dir="$(readlink -f "$(dirname "$vault_dst")")"; then return 1; fi
+    if [[ $pending_dir != "$dst_dir" ]]; then
       echo "Refusing pending vault outside user's Keyhole data directory ($dst_dir)" >&2
       return 1
-    }
+    fi
     validate_authorized_pub_file "$pub_src" || return 1
     validate_vault_matches_authorized_pub "$pub_src" "$pending_vault" "$target_user" || return 1
   elif [[ -n $pub_src ]]; then
@@ -578,46 +577,55 @@ coordinated_upgrade_stack() {
   _install_dir 0755 "$(dirname "$CLI_DST")" || return 1
   _install_dir 0755 "$ETC_DIR" || return 1
 
-  local stage backup new_rel new_rel_name
-  stage="$(mktemp -d "$lib_parent/.keyhole-stage-XXXXXX")" || return 1
-  backup="$(mktemp -d "$lib_parent/.keyhole-backup-XXXXXX")" || { rm -rf "$stage"; return 1; }
+  local stage backup new_rel new_rel_name staged_pub=""
+  if ! stage="$(mktemp -d "$lib_parent/.keyhole-stage-XXXXXX")"; then return 1; fi
+  if ! backup="$(mktemp -d "$lib_parent/.keyhole-backup-XXXXXX")"; then rm -rf "$stage"; return 1; fi
   chmod 0700 "$backup"
-  new_rel="$(mktemp -d "$releases_dir/rev-XXXXXX")" || { rm -rf "$stage" "$backup"; return 1; }
+  if ! new_rel="$(mktemp -d "$releases_dir/rev-XXXXXX")"; then rm -rf "$stage" "$backup"; return 1; fi
   chmod 0755 "$new_rel"
   new_rel_name="$(basename "$new_rel")"
   _abort_staged() { rm -rf "$stage" "$backup" "$new_rel"; return 1; }
 
   # 1. Build immutable candidate release inside $LIB_DST/releases/rev-XXXXXX (ZERO live edits).
-  _install_file 0755 "$ELEVATE_SRC" "$new_rel/keyhole-elevate" || _abort_staged
-  _install_dir 0755 "$new_rel/keyhole_core" || _abort_staged
+  if ! _install_file 0755 "$ELEVATE_SRC" "$new_rel/keyhole-elevate"; then _abort_staged; fi
+  if ! _install_dir 0755 "$new_rel/keyhole_core"; then _abort_staged; fi
   while IFS= read -r -d '' rel; do
     local src="$CORE_SRC/$rel" dst="$new_rel/keyhole_core/$rel"
-    (_install_dir 0755 "$(dirname "$dst")" && _install_file 0644 "$src" "$dst") || _abort_staged
+    if ! (_install_dir 0755 "$(dirname "$dst")" && _install_file 0644 "$src" "$dst"); then _abort_staged; fi
   done < <(cd "$CORE_SRC" && find . -type f -name '*.py' ! -path '*/__pycache__/*' -print0)
   _chown_tree_root "$new_rel"
   chmod 0755 "$new_rel"
 
-  (_write_elevate_dispatcher "$stage/elevate-dispatcher" && _write_cli_dispatcher "$stage/cli-dispatcher") || _abort_staged
-  local staged_pub=""
+  if ! _write_elevate_dispatcher "$stage/elevate-dispatcher"; then _abort_staged; fi
+  if ! _write_cli_dispatcher "$stage/cli-dispatcher"; then _abort_staged; fi
   if [[ -n $pub_src ]]; then
     staged_pub="$stage/authorized.pub.new"
-    install_file_durable 0644 "$pub_src" "$staged_pub" || _abort_staged
-    validate_authorized_pub_file "$staged_pub" || _abort_staged
+    if ! install_file_durable 0644 "$pub_src" "$staged_pub"; then _abort_staged; fi
+    if ! validate_authorized_pub_file "$staged_pub"; then _abort_staged; fi
     if [[ -n $pending_vault ]]; then
-      validate_vault_matches_authorized_pub "$staged_pub" "$pending_vault" "$target_user" || _abort_staged
+      if ! validate_vault_matches_authorized_pub "$staged_pub" "$pending_vault" "$target_user"; then _abort_staged; fi
     elif [[ -n $vault_dst && ( -f $vault_dst || $require_vault_match -eq 1 ) ]]; then
-      validate_vault_matches_authorized_pub "$staged_pub" "$vault_dst" "$target_user" || _abort_staged
+      if ! validate_vault_matches_authorized_pub "$staged_pub" "$vault_dst" "$target_user"; then _abort_staged; fi
     fi
   fi
   if [[ -n $base_rule ]]; then
     printf '%s\n' "$base_rule" > "$stage/sudoers-base"
     chmod 0440 "$stage/sudoers-base"
-    visudo -cf "$stage/sudoers-base" >/dev/null || { echo "Staged base sudoers rule failed visudo validation; aborting." >&2; _abort_staged; }
+    if ! visudo -cf "$stage/sudoers-base" >/dev/null; then
+      echo "Staged base sudoers rule failed visudo validation; aborting." >&2
+      _abort_staged
+    fi
   fi
 
   # 2. Pre-commit compatibility verification + full durability flush BEFORE touching live state.
-  verify_stack_handshake "$new_rel/keyhole-elevate" "$new_rel" || { echo "Refusing upgrade: staged verifier and recovery client failed compatibility check." >&2; _abort_staged; }
-  (fsync_tree_strict "$new_rel" && fsync_dir_strict "$LIB_DST" && fsync_dir_strict "$lib_parent") || { echo "Refusing upgrade: failed to durably flush staged release tree before activation." >&2; _abort_staged; }
+  if ! verify_stack_handshake "$new_rel/keyhole-elevate" "$new_rel"; then
+    echo "Refusing upgrade: staged verifier and recovery client failed compatibility check." >&2
+    _abort_staged
+  fi
+  if ! (fsync_tree_strict "$new_rel" && fsync_dir_strict "$LIB_DST" && fsync_dir_strict "$lib_parent"); then
+    echo "Refusing upgrade: failed to durably flush staged release tree before activation." >&2
+    _abort_staged
+  fi
 
   # 3. Snapshot prior live state (retained until activation or rollback is verified).
   local had_current=0 prev_current_target="" prev_rel_abs=""
@@ -625,26 +633,31 @@ coordinated_upgrade_stack() {
   local need_dispatcher_install=0 strict_suspended=0 vault_promotion_attempted=0 vault_promoted=0 has_union_pub=0
 
   if [[ -L "$LIB_DST/current" ]]; then
-    prev_current_target="$(readlink "$LIB_DST/current")" || _abort_staged
-    prev_rel_abs="$(readlink -f "$LIB_DST/current" 2>/dev/null || true)"
+    if ! prev_current_target="$(readlink "$LIB_DST/current")"; then _abort_staged; fi
+    if prev_rel_abs="$(readlink -f "$LIB_DST/current" 2>/dev/null)"; then :; else prev_rel_abs=""; fi
     had_current=1
   fi
-  [[ -d "$LIB_DST/keyhole_core" && ! -L "$LIB_DST/keyhole_core" ]] && had_legacy_core=1
-  if [[ -f $ELEVATE_DST && ! -L $ELEVATE_DST ]]; then cp -p "$ELEVATE_DST" "$backup/keyhole-elevate" || _abort_staged; had_elevate=1; fi
-  if [[ -f $CLI_DST && ! -L $CLI_DST ]]; then cp -p "$CLI_DST" "$backup/keyhole" || _abort_staged; had_cli=1; fi
-  if [[ -f $AUTH_PUB_DST && ! -L $AUTH_PUB_DST ]]; then cp -p "$AUTH_PUB_DST" "$backup/authorized.pub" || _abort_staged; had_pub=1; fi
-  if [[ -f $SUDOERS_BASE && ! -L $SUDOERS_BASE ]]; then cp -p "$SUDOERS_BASE" "$backup/sudoers-base" || _abort_staged; had_sudoers=1; fi
-  if [[ -f $SUDOERS_STRICT && ! -L $SUDOERS_STRICT ]]; then cp -p "$SUDOERS_STRICT" "$backup/sudoers-strict" || _abort_staged; had_strict=1; fi
+  if [[ -d "$LIB_DST/keyhole_core" && ! -L "$LIB_DST/keyhole_core" ]]; then
+    had_legacy_core=1
+  fi
+  if [[ -f $ELEVATE_DST && ! -L $ELEVATE_DST ]]; then if ! cp -p "$ELEVATE_DST" "$backup/keyhole-elevate"; then _abort_staged; fi; had_elevate=1; fi
+  if [[ -f $CLI_DST && ! -L $CLI_DST ]]; then if ! cp -p "$CLI_DST" "$backup/keyhole"; then _abort_staged; fi; had_cli=1; fi
+  if [[ -f $AUTH_PUB_DST && ! -L $AUTH_PUB_DST ]]; then if ! cp -p "$AUTH_PUB_DST" "$backup/authorized.pub"; then _abort_staged; fi; had_pub=1; fi
+  if [[ -f $SUDOERS_BASE && ! -L $SUDOERS_BASE ]]; then if ! cp -p "$SUDOERS_BASE" "$backup/sudoers-base"; then _abort_staged; fi; had_sudoers=1; fi
+  if [[ -f $SUDOERS_STRICT && ! -L $SUDOERS_STRICT ]]; then if ! cp -p "$SUDOERS_STRICT" "$backup/sudoers-strict"; then _abort_staged; fi; had_strict=1; fi
   if [[ -n $pending_vault && -n $vault_dst ]]; then
-    [[ ! -L $vault_dst ]] || { echo "Refusing symlink vault destination: $vault_dst" >&2; _abort_staged; }
-    if [[ -f $vault_dst ]]; then backup_user_vault_safely "$vault_dst" "$backup/vault.enc" "$target_user" || _abort_staged; had_vault=1; fi
+    if [[ -L $vault_dst ]]; then echo "Refusing symlink vault destination: $vault_dst" >&2; _abort_staged; fi
+    if [[ -f $vault_dst ]]; then if ! backup_user_vault_safely "$vault_dst" "$backup/vault.enc" "$target_user"; then _abort_staged; fi; had_vault=1; fi
   fi
 
   if [[ -n $staged_pub && $had_pub -eq 1 ]]; then
-    build_union_authorized_pub "$backup/authorized.pub" "$staged_pub" "$stage/authorized.pub.union" || _abort_staged
+    if ! build_union_authorized_pub "$backup/authorized.pub" "$staged_pub" "$stage/authorized.pub.union"; then _abort_staged; fi
     has_union_pub=1
   fi
-  fsync_tree_strict "$backup" || { echo "Refusing upgrade: failed to durably flush backup snapshot before activation." >&2; _abort_staged; }
+  if ! fsync_tree_strict "$backup"; then
+    echo "Refusing upgrade: failed to durably flush backup snapshot before activation." >&2
+    _abort_staged
+  fi
 
   if [[ $had_elevate -ne 1 || $had_cli -ne 1 ]] ||
      ! cmp -s "$ELEVATE_DST" "$stage/elevate-dispatcher" ||
@@ -667,11 +680,11 @@ coordinated_upgrade_stack() {
     # unless the on-disk vault is verified to match the prior generation!
     if [[ $vault_promotion_attempted -eq 1 ]]; then
       if [[ $has_union_pub -eq 1 ]]; then
-        install_file_durable 0644 "$stage/authorized.pub.union" "$AUTH_PUB_DST" || rollback_ok=0
+        if ! install_file_durable 0644 "$stage/authorized.pub.union" "$AUTH_PUB_DST"; then rollback_ok=0; fi
       fi
       if [[ $had_vault -eq 1 ]]; then
         if ! user_vault_matches_backup "$backup/vault.enc" "$vault_dst" "$target_user"; then
-          promote_user_vault_atomically "$backup/vault.enc" "$vault_dst" "$target_user" 1 || rollback_ok=0
+          if ! promote_user_vault_atomically "$backup/vault.enc" "$vault_dst" "$target_user" 1; then rollback_ok=0; fi
         fi
         if [[ $rollback_ok -ne 1 ]] || ! user_vault_matches_backup "$backup/vault.enc" "$vault_dst" "$target_user" ||
            ([[ $had_pub -eq 1 ]] && ! validate_vault_matches_authorized_pub "$backup/authorized.pub" "$vault_dst" "$target_user" 2>/dev/null); then
@@ -687,21 +700,21 @@ coordinated_upgrade_stack() {
     fi
 
     if [[ $had_current -eq 1 ]]; then
-      _atomic_switch_current "$prev_current_target" || rollback_ok=0
+      if ! _atomic_switch_current "$prev_current_target"; then rollback_ok=0; fi
     elif [[ -L "$LIB_DST/current" ]]; then
-      (rm -f "$LIB_DST/current" && fsync_dir_strict "$LIB_DST") || rollback_ok=0
+      if ! (rm -f "$LIB_DST/current" && fsync_dir_strict "$LIB_DST"); then rollback_ok=0; fi
     fi
 
     if [[ $need_dispatcher_install -eq 1 ]]; then
       if [[ $had_elevate -eq 1 ]]; then
-        install_file_durable 0755 "$backup/keyhole-elevate" "$ELEVATE_DST" || rollback_ok=0
+        if ! install_file_durable 0755 "$backup/keyhole-elevate" "$ELEVATE_DST"; then rollback_ok=0; fi
       else
-        rm -f "$ELEVATE_DST" || rollback_ok=0
+        if ! rm -f "$ELEVATE_DST"; then rollback_ok=0; fi
       fi
       if [[ $had_cli -eq 1 ]]; then
-        install_file_durable 0755 "$backup/keyhole" "$CLI_DST" || rollback_ok=0
+        if ! install_file_durable 0755 "$backup/keyhole" "$CLI_DST"; then rollback_ok=0; fi
       else
-        rm -f "$CLI_DST" || rollback_ok=0
+        if ! rm -f "$CLI_DST"; then rollback_ok=0; fi
       fi
     fi
 
@@ -709,9 +722,9 @@ coordinated_upgrade_stack() {
     # AFTER verifying the actual on-disk vault matches the prior generation!
     if [[ -n $pub_src && $vault_matches_prior -eq 1 ]]; then
       if [[ $had_pub -eq 1 ]]; then
-        install_file_durable 0644 "$backup/authorized.pub" "$AUTH_PUB_DST" || rollback_ok=0
+        if ! install_file_durable 0644 "$backup/authorized.pub" "$AUTH_PUB_DST"; then rollback_ok=0; fi
       else
-        rm -f "$AUTH_PUB_DST" || rollback_ok=0
+        if ! rm -f "$AUTH_PUB_DST"; then rollback_ok=0; fi
       fi
     elif [[ -n $pub_src && $vault_matches_prior -ne 1 ]]; then
       echo "On-disk vault generation could not be restored to prior keys; preserving transitional union keys in $AUTH_PUB_DST." >&2
@@ -719,9 +732,9 @@ coordinated_upgrade_stack() {
 
     if [[ -n $base_rule ]]; then
       if [[ $had_sudoers -eq 1 ]]; then
-        install_file_durable 0440 "$backup/sudoers-base" "$SUDOERS_BASE" || rollback_ok=0
+        if ! install_file_durable 0440 "$backup/sudoers-base" "$SUDOERS_BASE"; then rollback_ok=0; fi
       else
-        rm -f "$SUDOERS_BASE" || rollback_ok=0
+        if ! rm -f "$SUDOERS_BASE"; then rollback_ok=0; fi
       fi
     fi
 
